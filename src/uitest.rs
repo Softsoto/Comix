@@ -1,0 +1,622 @@
+//! uitest.rs - Drives the real interface without a window or a GPU: events
+//! are injected, secondary windows are run as child viewports, and frames are
+//! rasterised on the CPU into target/ui/*.png.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use egui::epaint::{ImageData, Primitive, Shape};
+use egui::{pos2, vec2, Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TextureId, Vec2, ViewportId, ViewportInfo};
+use image::{Rgba, RgbaImage};
+
+use super::App;
+use crate::menu::Act;
+use crate::prefs::Prefs;
+
+const MAIN: &str = "main";
+
+#[derive(Default)]
+struct World {
+    textures: HashMap<TextureId, Tex>,
+    events: HashMap<String, Vec<Event>>,
+    close: Option<String>,
+    texts: HashMap<String, Vec<(String, Rect)>>,
+    shots: HashMap<String, RgbaImage>,
+    seen: Vec<String>,
+    capture: bool,
+    time: f64,
+    ppp: f32,
+}
+
+thread_local!(static W: RefCell<World> = RefCell::new(World::default()));
+
+fn apply_textures(w: &mut World, d: &egui::TexturesDelta) {
+    for (id, deltas) in &d.set {
+        for delta in deltas {
+            let ImageData::Color(img) = &delta.image;
+            let [iw, ih] = img.resolution();
+            match delta.pos {
+                None => {
+                    w.textures.insert(*id, Tex { size: [iw, ih], px: img.pixels().to_vec() });
+                }
+                Some([x, y]) => {
+                    if let Some(t) = w.textures.get_mut(id) {
+                        for j in 0..ih {
+                            let o = (y + j) * t.size[0] + x;
+                            t.px[o..o + iw].copy_from_slice(&img.pixels()[j * iw..(j + 1) * iw]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Tex {
+    size: [usize; 2],
+    px: Vec<Color32>,
+}
+
+fn sample(t: &Tex, u: f32, v: f32) -> [f32; 4] {
+    let (w, h) = (t.size[0] as f32, t.size[1] as f32);
+    let (x, y) = ((u * w - 0.5).clamp(0.0, w - 1.0), (v * h - 0.5).clamp(0.0, h - 1.0));
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(t.size[0] - 1), (y0 + 1).min(t.size[1] - 1));
+    let (fx, fy) = (x.fract(), y.fract());
+    let px = |x: usize, y: usize| t.px[y * t.size[0] + x].to_array();
+    let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+    std::array::from_fn(|i| {
+        let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
+        let bot = c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
+        top * (1.0 - fy) + bot * fy
+    })
+}
+
+fn rasterise(w: &World, prims: Vec<egui::ClippedPrimitive>, size: [u32; 2], ppp: f32) -> RgbaImage {
+    let mut out = RgbaImage::from_pixel(size[0], size[1], Rgba([0, 0, 0, 255]));
+    for p in prims {
+        let Primitive::Mesh(m) = p.primitive else { continue };
+        let Some(tex) = w.textures.get(&m.texture_id) else { continue };
+        let c = p.clip_rect;
+        let cx0 = (c.left() * ppp).round().max(0.0) as i32;
+        let cy0 = (c.top() * ppp).round().max(0.0) as i32;
+        let cx1 = (c.right() * ppp).round().min(size[0] as f32) as i32;
+        let cy1 = (c.bottom() * ppp).round().min(size[1] as f32) as i32;
+        for t in m.indices.chunks_exact(3) {
+            let mut v = [m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]];
+            let edge = |a: Pos2, b: Pos2, p: Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+            for q in &mut v {
+                q.pos = pos2(q.pos.x * ppp, q.pos.y * ppp);
+            }
+            let mut area = edge(v[0].pos, v[1].pos, v[2].pos);
+            if area < 0.0 {
+                v.swap(1, 2);
+                area = -area;
+            }
+            if area < 1e-6 {
+                continue;
+            }
+            let xs = v.map(|q| q.pos.x);
+            let ys = v.map(|q| q.pos.y);
+            let min = |a: [f32; 3]| a[0].min(a[1]).min(a[2]);
+            let max = |a: [f32; 3]| a[0].max(a[1]).max(a[2]);
+            // Top-left rule, so shared edges are drawn only once.
+            let tl = |a: Pos2, b: Pos2| (a.y == b.y && b.x > a.x) || b.y < a.y;
+            let inc = [tl(v[1].pos, v[2].pos), tl(v[2].pos, v[0].pos), tl(v[0].pos, v[1].pos)];
+            for y in (min(ys).floor() as i32).max(cy0)..(max(ys).ceil() as i32).min(cy1) {
+                for x in (min(xs).floor() as i32).max(cx0)..(max(xs).ceil() as i32).min(cx1) {
+                    let q = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                    let e = [edge(v[1].pos, v[2].pos, q), edge(v[2].pos, v[0].pos, q), edge(v[0].pos, v[1].pos, q)];
+                    if (0..3).any(|i| e[i] < 0.0 || (e[i] == 0.0 && !inc[i])) {
+                        continue;
+                    }
+                    let k = e.map(|e| e / area);
+                    let u = (0..3).map(|i| v[i].uv.x * k[i]).sum();
+                    let vv = (0..3).map(|i| v[i].uv.y * k[i]).sum();
+                    let tc = sample(tex, u, vv);
+                    let cols = v.map(|q| q.color.to_array());
+                    let s: [f32; 4] = std::array::from_fn(|j| tc[j] * (0..3).map(|i| cols[i][j] as f32 * k[i]).sum::<f32>() / 255.0);
+                    let d = out.get_pixel_mut(x as u32, y as u32);
+                    for j in 0..3 {
+                        d[j] = (s[j] + d[j] as f32 * (1.0 - s[3] / 255.0)).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_text(s: &Shape, out: &mut Vec<(String, Rect)>) {
+    match s {
+        Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+        Shape::Vec(v) => v.iter().for_each(|s| collect_text(s, out)),
+        _ => {}
+    }
+}
+
+fn raw_input(name: &str, id: ViewportId, size: Vec2) -> RawInput {
+    W.with_borrow_mut(|w| {
+        let mut info = ViewportInfo { native_pixels_per_point: Some(w.ppp), focused: Some(true), ..Default::default() };
+        info.inner_rect = Some(Rect::from_min_size(pos2(50.0, 50.0), size));
+        if w.close.as_deref() == Some(name) {
+            w.close = None;
+            info.events.push(egui::ViewportEvent::Close);
+        }
+        RawInput {
+            viewport_id: id,
+            viewports: [(id, info)].into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            max_texture_side: Some(8192),
+            time: Some(w.time),
+            events: w.events.remove(name).unwrap_or_default(),
+            focused: true,
+            ..Default::default()
+        }
+    })
+}
+
+fn finish(ctx: &egui::Context, name: &str, mut out: egui::FullOutput, size: Vec2) {
+    W.with_borrow_mut(|w| apply_textures(w, &out.textures_delta));
+    out.textures_delta.clear();
+    let mut t = Vec::new();
+    out.shapes.iter().for_each(|s| collect_text(&s.shape, &mut t));
+    let ppp = out.pixels_per_point;
+    let cap = W.with_borrow_mut(|w| {
+        w.texts.insert(name.to_string(), t);
+        w.seen.push(name.to_string());
+        w.capture
+    });
+    if cap {
+        let prims = ctx.tessellate(out.shapes, ppp);
+        W.with_borrow_mut(|w| {
+            let img = rasterise(w, prims, [(size.x * ppp) as u32, (size.y * ppp) as u32], ppp);
+            w.shots.insert(name.to_string(), img);
+        });
+    }
+}
+
+struct Driver {
+    ctx: egui::Context,
+    app: App,
+    size: Vec2,
+}
+
+impl Driver {
+    fn new(prefs: Prefs, path: Option<PathBuf>, size: Vec2, ppp: f32) -> Self {
+        W.with_borrow_mut(|w| *w = World { ppp, ..Default::default() });
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut vp| {
+            let name = vp.builder.title.clone().unwrap_or_default();
+            let size = vp.builder.inner_size.unwrap_or(vec2(400.0, 300.0));
+            let input = raw_input(&name, vp.ids.this, size);
+            let out = ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui));
+            finish(ctx, &name, out, size);
+        });
+        let lang = crate::i18n::init(&prefs.language);
+        let app = App::new(&ctx, prefs, lang, path, 1, false, false);
+        let mut d = Driver { ctx, app, size };
+        d.settle();
+        d
+    }
+
+    fn step(&mut self) {
+        W.with_borrow_mut(|w| {
+            w.time += 1.0 / 60.0;
+            w.texts.clear();
+            w.seen.clear();
+        });
+        let input = raw_input(MAIN, ViewportId::ROOT, self.size);
+        let app = &mut self.app;
+        let out = self.ctx.run_ui(input, |ui| app.ui_main(ui));
+        finish(&self.ctx, MAIN, out, self.size);
+    }
+
+    /// Run frames until background work (thumbnails, covers...) had time.
+    fn settle(&mut self) {
+        for _ in 0..12 {
+            self.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn send(&mut self, win: &str, e: Event) {
+        W.with_borrow_mut(|w| w.events.entry(win.to_string()).or_default().push(e));
+        self.step();
+    }
+
+    fn click_at(&mut self, win: &str, pos: Pos2, button: PointerButton) {
+        self.send(win, Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            self.send(win, Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        }
+        // Keep successive clicks from being merged into double clicks.
+        W.with_borrow_mut(|w| w.time += 1.0);
+        self.step();
+        self.step();
+    }
+
+    fn drag(&mut self, win: &str, a: Pos2, b: Pos2) {
+        let button = PointerButton::Primary;
+        self.send(win, Event::PointerMoved(a));
+        self.send(win, Event::PointerButton { pos: a, button, pressed: true, modifiers: Modifiers::NONE });
+        for i in 1..=5 {
+            self.send(win, Event::PointerMoved(a + (b - a) * (i as f32 / 5.0)));
+        }
+        self.send(win, Event::PointerButton { pos: b, button, pressed: false, modifiers: Modifiers::NONE });
+        self.step();
+    }
+
+    fn find(&self, win: &str, text: &str) -> Pos2 {
+        W.with_borrow(|w| {
+            let t = w.texts.get(win).unwrap_or_else(|| panic!("no window '{win}', have {:?}", w.seen));
+            t.iter().rev().find(|x| x.0 == text).unwrap_or_else(|| panic!("no text '{text}' in '{win}': {:?}", t.iter().map(|x| &x.0).collect::<Vec<_>>())).1.center()
+        })
+    }
+
+    fn has(&self, win: &str, text: &str) -> bool {
+        W.with_borrow(|w| w.texts.get(win).is_some_and(|t| t.iter().any(|x| x.0.contains(text))))
+    }
+
+    fn open(&self, win: &str) -> bool {
+        W.with_borrow(|w| w.seen.iter().any(|s| s == win))
+    }
+
+    fn click(&mut self, win: &str, text: &str) {
+        let p = self.find(win, text);
+        self.click_at(win, p, PointerButton::Primary);
+    }
+
+    fn key(&mut self, win: &str, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.send(win, Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        self.step();
+    }
+
+    fn wheel(&mut self, pos: Pos2, dy: f32) {
+        self.send(MAIN, Event::PointerMoved(pos));
+        self.send(
+            MAIN,
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE },
+        );
+        self.step();
+    }
+
+    fn close(&mut self, win: &str) {
+        W.with_borrow_mut(|w| w.close = Some(win.to_string()));
+        self.step();
+        self.step();
+        assert!(!self.open(win), "'{win}' did not close");
+    }
+
+    fn act(&mut self, a: Act) {
+        let ctx = self.ctx.clone();
+        self.app.activate(&ctx, a);
+        self.settle();
+    }
+
+    fn shot(&mut self, win: &str, file: &str) {
+        W.with_borrow_mut(|w| w.capture = true);
+        self.step();
+        let img = W.with_borrow_mut(|w| {
+            w.capture = false;
+            w.shots.remove(win)
+        });
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui");
+        std::fs::create_dir_all(&dir).unwrap();
+        img.unwrap_or_else(|| panic!("no window '{win}'")).save(dir.join(format!("{file}.png"))).unwrap();
+    }
+
+    fn page(&self) -> usize {
+        self.app.fh.get_current_page()
+    }
+}
+
+/// A drawn "comic page": paper, black-framed colour panels, per-page hue.
+fn comic_page(n: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut img = RgbaImage::from_pixel(w, h, Rgba([250, 247, 238, 255]));
+    let cols = [[196, 70, 54], [62, 112, 160], [226, 178, 70], [90, 140, 84], [130, 92, 140]];
+    let rows = 2 + n % 2;
+    let g = 24;
+    for r in 0..rows {
+        let split = [w / 2, w / 3, w * 2 / 3][((r + n) % 3) as usize];
+        for (i, (x0, x1)) in [(g, split - g / 2), (split + g / 2, w - g)].into_iter().enumerate() {
+            let (y0, y1) = (g + r * (h - g) / rows, (r + 1) * (h - g) / rows);
+            let c = cols[((n + r * 2 + i as u32) % 5) as usize];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let b = x - x0 < 5 || x1 - x <= 5 || y - y0 < 5 || y1 - y <= 5;
+                    let (dx, dy) = (x as i64 - (x0 + x1) as i64 / 2, y as i64 - (y0 + y1) as i64 / 2);
+                    let circle = dx * dx + dy * dy < ((x1 - x0).min(y1 - y0) as i64 / 3).pow(2);
+                    let dots = !circle && (x / 6 + y / 6) % 2 == 0;
+                    let k = if dots { 0.88 } else if circle { 1.15 } else { 1.0 };
+                    let px = if b { [20, 20, 20] } else { c.map(|v: i32| (v as f32 * k).min(255.0) as u8) };
+                    img.put_pixel(x, y, Rgba([px[0], px[1], px[2], 255]));
+                }
+            }
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
+fn make_comic(p: &Path, first: u32, pages: u32) {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    for i in 1..=pages {
+        z.start_file(format!("pagina {i}.jpg"), o).unwrap();
+        z.write_all(&comic_page(first + i, 620, 900)).unwrap();
+    }
+    z.start_file("leeme.txt", o).unwrap();
+    z.write_all("Escaneado para pruebas.\nÑandú, café, corazón.".as_bytes()).unwrap();
+    z.finish().unwrap();
+}
+
+/// Keep the user's real preferences, library and thumbnails out of it.
+fn sandbox() -> tempfile::TempDir {
+    static DATA: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        // Set once, before any UI test reads them.
+        unsafe {
+            std::env::set_var("COMIX_CONFIG_DIR", d.path().join("config"));
+            std::env::set_var("COMIX_DATA_DIR", d.path().join("data"));
+        }
+        d
+    });
+    assert!(crate::prefs::config_dir().starts_with(std::env::temp_dir()) || std::env::var_os("COMIX_CONFIG_DIR").is_some());
+    tempfile::tempdir().unwrap()
+}
+
+fn es() -> Prefs {
+    Prefs { language: "es".into(), ..Default::default() }
+}
+
+#[test]
+fn ui_viewer() {
+    let dir = sandbox();
+    let c = dir.path().join("Aventura 1.cbz");
+    make_comic(&c, 0, 6);
+    let mut d = Driver::new(es(), Some(c), vec2(760.0, 820.0), 1.0);
+    assert!(d.app.fh.file_loaded);
+    d.shot(MAIN, "01-principal");
+    let mid = pos2(430.0, 400.0);
+    d.key(MAIN, Key::PageDown, Modifiers::NONE);
+    assert_eq!(d.page(), 2);
+    d.click_at(MAIN, mid, PointerButton::Primary);
+    assert_eq!(d.page(), 3, "click = next page");
+    d.wheel(mid, 1.0);
+    assert_eq!(d.page(), 2, "wheel up in best fit = previous page");
+    d.act(Act::DoublePage);
+    d.shot(MAIN, "02-doble-pagina");
+    assert!(d.app.right_tex.is_some());
+    d.key(MAIN, Key::End, Modifiers::NONE);
+    assert_eq!(d.page(), 5);
+    d.act(Act::DoublePage);
+    d.act(Act::FitWidth);
+    d.key(MAIN, Key::Home, Modifiers::NONE);
+    d.wheel(mid, -1.0);
+    assert!(d.app.vval > 0.0, "wheel scrolls in fit-width");
+    d.shot(MAIN, "03-ajustar-ancho");
+    d.drag(MAIN, mid, mid - vec2(0.0, 120.0));
+    assert!(d.app.vval > 100.0 && d.page() == 1, "dragging pans and does not flip");
+    d.act(Act::Lens);
+    d.send(MAIN, Event::PointerMoved(mid));
+    d.shot(MAIN, "04-lupa");
+    d.act(Act::Lens);
+    d.click_at(MAIN, mid, PointerButton::Secondary);
+    d.shot(MAIN, "05-menu-contextual");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    for i in 0..d.app.menu_titles().len() {
+        let t = d.app.menu_titles()[i].clone();
+        d.click(MAIN, &t);
+        assert!(d.app.open_menu.is_some(), "menu {t}");
+        d.shot(MAIN, &format!("06-menu-{i}"));
+        d.key(MAIN, Key::Escape, Modifiers::NONE);
+        assert!(d.app.open_menu.is_none(), "Escape closes menu {t}");
+    }
+    d.act(Act::BestFit);
+    d.act(Act::Rotate90);
+    d.shot(MAIN, "07-rotada");
+}
+
+#[test]
+fn ui_dialogs() {
+    let dir = sandbox();
+    let c = dir.path().join("Aventura 1.cbz");
+    make_comic(&c, 0, 5);
+    let mut d = Driver::new(es(), Some(c), vec2(760.0, 820.0), 1.0);
+    let t = crate::i18n::tr;
+    let (prefs, props, comments, enh, edit, bm, about, maint) =
+        (t("Preferences"), t("Properties"), t("Comments"), t("Enhance image"), t("Edit archive"), t("Edit bookmarks"), t("About"), t("Thumbnail maintenance"));
+    let closebtn = crate::i18n::trm("_Close");
+
+    d.act(Act::Preferences);
+    d.shot(&prefs, "10-preferencias-1");
+    assert!(d.app.prefs.show_page_numbers_on_thumbnails);
+    d.click(&prefs, &t("Show page numbers on thumbnails."));
+    assert!(!d.app.prefs.show_page_numbers_on_thumbnails);
+    d.click(&prefs, &t("Behaviour"));
+    d.shot(&prefs, "11-preferencias-2");
+    d.click(&prefs, &t("Display"));
+    d.shot(&prefs, "12-preferencias-3");
+    d.click(&prefs, &t("Best fit mode"));
+    d.shot(&prefs, "13-combo");
+    d.click(&prefs, &t("Fit width mode"));
+    assert_eq!(d.app.prefs.default_zoom_mode, 1);
+    d.click(&prefs, &closebtn);
+    assert!(!d.open(&prefs));
+    assert_eq!(Prefs::load().default_zoom_mode, 1, "saved on close");
+
+    d.act(Act::Properties);
+    d.shot(&props, "14-propiedades-archivo");
+    d.click(&props, &t("Image"));
+    d.shot(&props, "15-propiedades-imagen");
+    d.close(&props);
+
+    d.act(Act::Comments);
+    assert!(d.has(&comments, "Ñandú"));
+    d.shot(&comments, "16-comentarios");
+    d.key(&comments, Key::Escape, Modifiers::NONE);
+    assert!(!d.open(&comments), "Escape closes dialogs");
+
+    d.act(Act::EnhanceImage);
+    d.click(&enh, &t("Automatically adjust contrast."));
+    assert!(d.app.enhancer.autocontrast);
+    d.shot(&enh, "17-mejorar");
+    d.click(&enh, &t("Defaults"));
+    assert!(!d.app.enhancer.autocontrast);
+    d.close(&enh);
+
+    d.act(Act::EditArchive);
+    d.shot(&edit, "18-editar-archivo");
+    d.click(&edit, &t("Other files"));
+    assert!(d.has(&edit, "leeme.txt"));
+    d.shot(&edit, "19-otros-archivos");
+    d.close(&edit);
+
+    d.act(Act::AddBookmark);
+    d.key(MAIN, Key::PageDown, Modifiers::NONE);
+    d.act(Act::AddBookmark);
+    let n = d.app.bookmarks.bookmarks.len();
+    d.act(Act::EditBookmarks);
+    d.shot(&bm, "20-marcadores");
+    d.close(&bm);
+    assert_eq!(d.app.bookmarks.bookmarks.len(), n);
+    d.act(Act::ClearBookmarks);
+    d.shot("Comix", "21-confirmar");
+    d.click("Comix", &t("No"));
+    assert_eq!(d.app.bookmarks.bookmarks.len(), n);
+    d.act(Act::ClearBookmarks);
+    d.click("Comix", &t("Yes"));
+    assert!(d.app.bookmarks.bookmarks.is_empty());
+
+    d.act(Act::About);
+    d.shot(&about, "22-acerca");
+    d.click(&about, &t("Credits"));
+    assert!(d.has(&about, "Sebastian Sotomontes") && d.has(&about, "Pontus Ekberg"));
+    d.shot(&about, "23-creditos");
+    d.close(&about);
+
+    d.act(Act::ThumbnailMaintenance);
+    d.shot(&maint, "24-mantenimiento");
+    d.click(&maint, &t("Cleanup"));
+    d.settle();
+    d.close(&maint);
+}
+
+#[test]
+fn ui_library() {
+    let dir = sandbox();
+    let mut books = Vec::new();
+    for i in 1..=7 {
+        let p = dir.path().join(format!("Tomo {i}.cbz"));
+        make_comic(&p, i * 2, 2);
+        books.push(p);
+    }
+    let mut d = Driver::new(es(), None, vec2(700.0, 500.0), 1.0);
+    d.shot(MAIN, "30-vacia");
+    let t = crate::i18n::tr;
+    let lib = t("Library");
+    d.act(Act::Library);
+    d.app.library.as_mut().unwrap().add_books(books, None);
+    for _ in 0..15 {
+        d.settle();
+        if !d.app.library.as_ref().unwrap().modal_open() {
+            break;
+        }
+    }
+    d.settle();
+    d.settle();
+    d.click(&lib, &t("Add collection"));
+    d.shot("Comix", "31-nueva-coleccion");
+    d.key("Comix", Key::A, Modifiers::COMMAND);
+    d.send("Comix", Event::Text("Mangas".into()));
+    d.click("Comix", &t("OK"));
+    assert!(d.has(&lib, "Mangas"), "collection was created");
+    d.click(&lib, &t("All books"));
+    d.settle();
+    let first = pos2(217.0 + 50.0, 70.0);
+    d.click_at(&lib, first, PointerButton::Primary);
+    assert!(d.has(&lib, "Tomo "), "info box shows the selected book");
+    d.shot(&lib, "32-biblioteca");
+    let dest = d.find(&lib, "Mangas");
+    d.drag(&lib, first, dest);
+    d.click(&lib, "Mangas");
+    d.settle();
+    d.click_at(&lib, first, PointerButton::Primary);
+    assert!(d.has(&lib, "Tomo "), "dropped book is in the collection");
+    d.click_at(&lib, first, PointerButton::Secondary);
+    d.shot(&lib, "33-biblioteca-menu");
+    d.key(&lib, Key::Escape, Modifiers::NONE);
+    assert!(d.open(&lib), "Escape only closes the menu");
+    d.click(&lib, &t("Open"));
+    d.settle();
+    assert!(d.app.fh.file_loaded && d.app.library.is_none(), "Open loads the book");
+}
+
+#[test]
+fn ui_hidpi() {
+    let dir = sandbox();
+    let c = dir.path().join("Aventura 1.cbz");
+    make_comic(&c, 0, 3);
+    let mut d = Driver::new(es(), Some(c), vec2(640.0, 620.0), 1.5);
+    assert_eq!(d.ctx.pixels_per_point(), 1.5);
+    d.act(Act::FitManual);
+    d.shot(MAIN, "40-hidpi");
+}
+
+/// Captures for the README (COMIX_DEMO = folder with .cbz files).
+#[test]
+#[ignore]
+fn readme_shots() {
+    let _s = sandbox();
+    let mut books: Vec<PathBuf> = std::fs::read_dir(std::env::var("COMIX_DEMO").unwrap()).unwrap().map(|e| e.unwrap().path()).collect();
+    books.sort();
+    let t = crate::i18n::tr;
+    let mut d = Driver::new(es(), Some(books[0].clone()), vec2(860.0, 900.0), 1.0);
+    d.settle();
+    d.settle();
+    d.shot(MAIN, "r-visor");
+    let ver = d.app.menu_titles()[2].clone();
+    d.click(MAIN, &ver);
+    d.shot(MAIN, "r-menu");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.act(Act::FitWidth);
+    d.act(Act::Lens);
+    d.send(MAIN, Event::PointerMoved(pos2(520.0, 470.0)));
+    d.shot(MAIN, "r-lupa");
+    d.act(Act::Lens);
+    d.act(Act::EnhanceImage);
+    d.shot(&t("Enhance image"), "r-mejorar");
+    d.close(&t("Enhance image"));
+    d.act(Act::Preferences);
+    d.shot(&t("Preferences"), "r-preferencias");
+    d.close(&t("Preferences"));
+    d.act(Act::EditArchive);
+    for _ in 0..8 {
+        d.settle();
+    }
+    d.shot(&t("Edit archive"), "r-editar");
+    d.close(&t("Edit archive"));
+    d.act(Act::Library);
+    d.app.library.as_mut().unwrap().add_books(books.clone(), None);
+    for _ in 0..40 {
+        d.settle();
+    }
+    let lib = t("Library");
+    d.click_at(&lib, pos2(267.0, 70.0), PointerButton::Primary);
+    d.shot(&lib, "r-biblioteca");
+    let mut d = Driver::new(es(), Some(books[0].clone()), vec2(1200.0, 820.0), 1.0);
+    d.act(Act::DoublePage);
+    d.settle();
+    d.settle();
+    d.shot(MAIN, "r-doble");
+}

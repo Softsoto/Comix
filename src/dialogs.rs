@@ -1,0 +1,1327 @@
+//! dialogs.rs - Secondary windows (preferences, properties, comments, image
+//! enhancement, archive editor, bookmarks, about, thumbnail maintenance).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use egui::{pos2, vec2, Align2, Color32, ColorImage, Context, CornerRadius, Id, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+
+use crate::app::{fmt1, format_mib, upload, wheel_steps, App};
+use crate::archive::{self, ImageSource};
+use crate::bookmarks::Bookmark;
+use crate::filehandler::{Entry, FileHandler};
+use crate::gtk::{self, shade, BG, FG};
+use crate::i18n::{self, tr, trm};
+use crate::icons::Icons;
+use crate::imageops;
+use crate::menu::{self, Act, Item, MenuResult, PopupState};
+use crate::thumbnail::{self, CleanProgress};
+
+pub const UV: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
+
+// --------------------------------------------------------------------------
+// Generic helpers
+// --------------------------------------------------------------------------
+
+/// Show a GTK-like dialog window. Returns true when it should be closed
+/// (window manager close button or Escape).
+pub fn window(ctx: &Context, name: &str, title: &str, size: Vec2, resizable: bool, mut body: impl FnMut(&mut Ui)) -> bool {
+    let id = ViewportId::from_hash_of(("comix", name));
+    let mut b = ViewportBuilder::default().with_title(title).with_inner_size(size).with_resizable(resizable).with_icon(crate::icons::app_icon_data());
+    b = if resizable { b.with_min_inner_size(vec2(320.0, 240.0)) } else { b.with_minimize_button(false).with_maximize_button(false) };
+    ctx.show_viewport_immediate(id, b, |ui, _| {
+        gtk::dialog_bg(ui);
+        let inner = ui.max_rect().shrink(10.0);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        body(&mut child);
+        let focus = ui.ctx().memory(|m| m.focused().is_some());
+        ui.input(|i| i.viewport().close_requested() || (!focus && i.key_pressed(Key::Escape)))
+    })
+}
+
+/// Split <ui> into a content rect and a bottom row for the buttons.
+fn with_actions(ui: &mut Ui, content: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let r = ui.max_rect();
+    let c = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 37.0));
+    let a = Rect::from_min_max(pos2(r.left(), r.bottom() - 27.0), r.max);
+    let mk = |r: Rect| egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min));
+    content(&mut ui.new_child(mk(c)));
+    gtk::action_area(&mut ui.new_child(mk(a)), left, right);
+}
+
+/// Vertically scrolled, framed white area. <body> paints inside the given
+/// rect (already offset); returns the body's result.
+pub fn scrolled<R>(ui: &mut Ui, id: Id, rect: Rect, bg: Color32, content_h: f32, step: f32, body: impl FnOnce(&mut Ui, Rect) -> R) -> R {
+    let mut off: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let view = Rect::from_min_max(rect.min + vec2(1.0, 1.0), pos2(rect.right() - gtk::SCROLLBAR_W, rect.bottom() - 1.0));
+    gtk::fill(ui.painter(), rect, bg);
+    let hover = ui.is_enabled() && ui.ctx().pointer_hover_pos().is_some_and(|p| view.contains(p));
+    if hover {
+        off -= wheel_steps(ui.ctx()).y * step;
+    }
+    let sb = Rect::from_min_max(pos2(view.right(), rect.top()), rect.max);
+    off = off.clamp(0.0, (content_h - view.height()).max(0.0));
+    gtk::scrollbar(ui, id.with("sb"), sb, true, &mut off, content_h.max(view.height()), view.height(), 20.0);
+    ui.ctx().data_mut(|d| d.insert_temp(id, off));
+    let content = Rect::from_min_size(view.min - vec2(0.0, off), vec2(view.width(), content_h.max(view.height())));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).id_salt(id.with("c")));
+    child.set_clip_rect(view.intersect(ui.clip_rect()));
+    let r = body(&mut child, content);
+    gtk::shadow_in(ui.painter(), rect);
+    r
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Buttons {
+    YesNo,
+    OkCancel,
+    Close,
+}
+
+/// gtk.MessageDialog, optionally with a text entry.
+pub struct Msg<A> {
+    pub icon: &'static str,
+    pub primary: String,
+    pub secondary: String,
+    pub buttons: Buttons,
+    pub entry: Option<String>,
+    pub action: A,
+}
+
+/// Returns Some(accepted) once answered.
+pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<bool> {
+    let mut answer = None;
+    let w = 440.0;
+    let h2 = ctx.fonts_mut(|f| f.layout(m.secondary.clone(), gtk::font(), FG, w - 80.0).size().y);
+    let h1 = ctx.fonts_mut(|f| f.layout(m.primary.clone(), gtk::font_sized(15.0, true), FG, w - 80.0).size().y);
+    let size = vec2(w, h1 + h2 + if m.entry.is_some() { 35.0 } else { 0.0 } + 90.0);
+    let closed = window(ctx, "message", "Comix", size, false, |ui| {
+        let mut enter = false;
+        with_actions(
+            ui,
+            |ui| {
+                let r = ui.max_rect();
+                if let Some(t) = icons.get(m.icon) {
+                    ui.painter().image(t.id(), Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(32.0, 32.0)), UV, Color32::WHITE);
+                }
+                ui.horizontal_top(|ui| {
+                    ui.add_space(50.0);
+                    ui.vertical(|ui| {
+                        gtk::wrapped_label(ui, &m.primary, gtk::font_sized(15.0, true), w - 80.0);
+                        ui.add_space(6.0);
+                        gtk::wrapped_label(ui, &m.secondary, gtk::font(), w - 80.0);
+                        if let Some(e) = &mut m.entry {
+                            ui.add_space(6.0);
+                            let resp = gtk::entry(ui, "msg-entry", e, w - 80.0);
+                            let init = Id::unique("msg-entry-init");
+                            if !ui.ctx().data(|d| d.get_temp::<bool>(init)).unwrap_or(false) {
+                                resp.request_focus();
+                                ui.ctx().data_mut(|d| d.insert_temp(init, true));
+                            }
+                            enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        }
+                    });
+                });
+            },
+            |_| {},
+            |ui| {
+                let (yes, no) = match m.buttons {
+                    Buttons::YesNo => (Some(tr("Yes")), tr("No")),
+                    Buttons::OkCancel => (Some(tr("OK")), tr("Cancel")),
+                    Buttons::Close => (None, trm("_Close")),
+                };
+                if let Some(y) = yes {
+                    if gtk::button(ui, None, &y, true).clicked() {
+                        answer = Some(true);
+                    }
+                }
+                if gtk::button(ui, None, &no, true).clicked() {
+                    answer = Some(false);
+                }
+            },
+        );
+        if enter {
+            answer = Some(true);
+        }
+    });
+    if closed && answer.is_none() {
+        answer = Some(false);
+    }
+    if answer.is_some() {
+        ctx.data_mut(|d| d.remove::<bool>(Id::unique("msg-entry-init")));
+    }
+    answer
+}
+
+// --------------------------------------------------------------------------
+// Dialog state
+// --------------------------------------------------------------------------
+
+pub enum MainMsg {
+    ClearBookmarks,
+    Info,
+}
+
+struct PropPage {
+    tab: String,
+    thumb: Option<TextureHandle>,
+    thumb_img: image::RgbaImage,
+    name: String,
+    main: Vec<String>,
+    secondary: Vec<(String, String)>,
+}
+
+struct EditImg {
+    src: ImageSource,
+    tex: TextureHandle,
+}
+
+enum Loaded {
+    Image(ImageSource, ColorImage),
+    Other(ImageSource),
+    Failed,
+    Done,
+}
+
+struct EditState {
+    tab: usize,
+    images: Vec<EditImg>,
+    others: Vec<ImageSource>,
+    sel: BTreeSet<usize>,
+    sel_other: Option<usize>,
+    rx: crossbeam_channel::Receiver<Loaded>,
+    loading: bool,
+    failed: usize,
+    drag: Option<usize>,
+    menu: Option<(Pos2, PopupState)>,
+    saving: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+}
+
+struct Maint {
+    count: usize,
+    size: u64,
+    run: Option<Arc<Mutex<CleanProgress>>>,
+}
+
+#[derive(Default)]
+pub struct Dialogs {
+    pub histogram_dirty: bool,
+    pub lens_by_middle: bool,
+    pub main_area_rect: Option<Rect>,
+    prefs_open: bool,
+    prefs_tab: usize,
+    ext_buf: Option<String>,
+    props: Option<(usize, Vec<PropPage>)>,
+    comments: Option<(usize, Vec<(String, String)>)>,
+    enhance_open: bool,
+    hist_tex: Option<TextureHandle>,
+    edit: Option<EditState>,
+    start_edit: bool,
+    bm: Option<(Vec<Bookmark>, Option<usize>)>,
+    bm_start: bool,
+    about: Option<usize>,
+    logo: Option<TextureHandle>,
+    maint: Option<Maint>,
+    pub msg: Option<Msg<MainMsg>>,
+}
+
+impl Dialogs {
+    pub fn is_modal_open(&self) -> bool {
+        self.msg.is_some() || self.edit.is_some() || self.bm.is_some()
+    }
+
+    pub fn on_file_changed(&mut self) {
+        self.props = None;
+        self.comments = None;
+        self.histogram_dirty = true;
+        self.hist_tex = None;
+    }
+
+    pub fn open(&mut self, act: Act, fh: &FileHandler) {
+        match act {
+            Act::Preferences => self.prefs_open = true,
+            Act::EnhanceImage => {
+                self.enhance_open = true;
+                self.histogram_dirty = true;
+            }
+            Act::About => self.about = Some(0),
+            Act::Properties => self.props = Some((0, build_properties(fh))),
+            Act::Comments => {
+                let v = (1..=fh.get_number_of_comments())
+                    .map(|n| {
+                        let name = fh.get_comment_name(n);
+                        let text = fh.get_comment_bytes(n).map(|b| decode_text(&b)).unwrap_or_else(|| fmt1("Could not read %s", &name));
+                        (name, text)
+                    })
+                    .collect();
+                self.comments = Some((0, v));
+            }
+            Act::ThumbnailMaintenance => {
+                let (count, size) = thumbnail::count(&thumbnail::thumb_base());
+                self.maint = Some(Maint { count, size, run: None });
+            }
+            Act::EditArchive => self.start_edit = true,
+            Act::EditBookmarks => self.bm_start = true,
+            Act::ClearBookmarks => {
+                self.msg = Some(Msg {
+                    icon: "dialog-question",
+                    primary: tr("Clear all bookmarks?"),
+                    secondary: tr("All stored bookmarks will be removed. Are you sure that you want to continue?"),
+                    buttons: Buttons::YesNo,
+                    entry: None,
+                    action: MainMsg::ClearBookmarks,
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// UTF-8 (with or without BOM), UTF-16 with BOM, otherwise Latin-1.
+pub fn decode_text(b: &[u8]) -> String {
+    let s = if let Some(r) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(r).into_owned()
+    } else if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
+        let le = b[0] == 0xFF;
+        let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8(b.to_vec()).unwrap_or_else(|_| b.iter().map(|&c| c as char).collect())
+    };
+    s.replace("\r\n", "\n").replace('\t', "        ")
+}
+
+fn file_times(path: &Path) -> Vec<(String, String)> {
+    let mut v = vec![(tr("Location"), path.parent().map(|p| p.display().to_string()).unwrap_or_default())];
+    if let Ok(m) = std::fs::metadata(path) {
+        let f = |t: std::io::Result<std::time::SystemTime>| t.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d, %H:%M:%S").to_string()).unwrap_or_default();
+        v.push((tr("Accessed"), f(m.accessed())));
+        v.push((tr("Modified"), f(m.modified())));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            v.push((tr("Permissions"), format!("{:04o}", m.mode() & 0o7777)));
+            let uid = m.uid().to_string();
+            let name = std::fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|p| p.lines().find(|l| l.split(':').nth(2) == Some(&uid)).and_then(|l| l.split(':').next().map(String::from)));
+            v.push((tr("Owner"), name.unwrap_or(uid)));
+        }
+    }
+    v
+}
+
+fn build_properties(fh: &FileHandler) -> Vec<PropPage> {
+    let mut pages = Vec::new();
+    let thumb = |page: usize| imageops::add_border(&imageops::make_thumbnail(&fh.get_page(page), 200, 128, 0), 1, [0, 0, 0, 255]);
+    let base = fh.get_path_to_base();
+    if let (Some(t), Some(b)) = (fh.archive_type, &base) {
+        pages.push(PropPage {
+            tab: tr("Archive"),
+            thumb: None,
+            thumb_img: thumb(1),
+            name: fh.get_pretty_current_filename(),
+            main: vec![
+                fmt1("%d pages", &fh.get_number_of_pages()),
+                fmt1("%d comments", &fh.get_number_of_comments()),
+                archive::get_name(t),
+                format_mib(std::fs::metadata(b).map(|m| m.len()).unwrap_or(0)),
+            ],
+            secondary: file_times(b),
+        });
+    }
+    let cur = fh.get_current_page();
+    let d = fh.get_page(cur);
+    let size = fh.page_bytes(cur).map(|b| b.len()).unwrap_or(0);
+    let secondary = match fh.get_page_entry(cur) {
+        Some(Entry::Disk(p)) => file_times(&p),
+        // Inside an archive: show its path within the archive.
+        Some(Entry::InArchive(n)) => vec![(tr("Location"), format!("{}/{}", fh.get_pretty_current_filename(), n))],
+        None => vec![],
+    };
+    pages.push(PropPage {
+        tab: tr("Image"),
+        thumb: None,
+        thumb_img: thumb(cur),
+        name: fh.get_page_name(cur).rsplit('/').next().unwrap_or_default().to_string(),
+        main: vec![format!("{}x{} px", d.img.width(), d.img.height()), d.format_name.clone(), format!("{:.1} KiB", size as f64 / 1024.0)],
+        secondary,
+    });
+    pages
+}
+
+impl App {
+    pub fn show_dialogs(&mut self, ctx: &Context) {
+        self.dlg_prefs(ctx);
+        self.dlg_properties(ctx);
+        self.dlg_comments(ctx);
+        self.dlg_enhance(ctx);
+        self.dlg_edit(ctx);
+        self.dlg_bookmarks(ctx);
+        self.dlg_about(ctx);
+        self.dlg_maintenance(ctx);
+        if let Some(mut m) = self.dialogs.msg.take() {
+            match show_message(ctx, &self.icons, &mut m) {
+                Some(true) => {
+                    if let MainMsg::ClearBookmarks = m.action {
+                        self.bookmarks.bookmarks.clear();
+                        self.bookmarks.save();
+                    }
+                }
+                Some(false) => {}
+                None => self.dialogs.msg = Some(m),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_prefs(&mut self, ctx: &Context) {
+        if !self.dialogs.prefs_open {
+            return;
+        }
+        let tabs = [tr("Appearance"), tr("Behaviour"), tr("Display")];
+        let mut tab = self.dialogs.prefs_tab;
+        let icons = self.icons.clone();
+        let mut close = false;
+        close |= window(ctx, "prefs", &tr("Preferences"), vec2(600.0, 590.0), false, |ui| {
+            let mut c = false;
+            with_actions(
+                ui,
+                |ui| {
+                    gtk::notebook(ui, "prefs", &tabs, &mut tab, |ui, t| {
+                        let r = ui.max_rect().shrink(12.0);
+                        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        match t {
+                            0 => self.prefs_appearance(&mut ui),
+                            1 => self.prefs_behaviour(&mut ui),
+                            _ => self.prefs_display(&mut ui),
+                        }
+                    })
+                },
+                |_| {},
+                |ui| c = gtk::button(ui, icons.get("stop"), &trm("_Close"), true).clicked(),
+            );
+            close |= c;
+        });
+        self.dialogs.prefs_tab = tab;
+        if close {
+            self.commit_extensions();
+            self.dialogs.prefs_open = false;
+            self.prefs.save();
+        }
+    }
+
+    fn commit_extensions(&mut self) {
+        if let Some(b) = self.dialogs.ext_buf.take() {
+            self.prefs.comment_extensions = b.split(',').map(|e| e.trim().trim_start_matches('.').to_string()).filter(|e| !e.is_empty()).collect();
+        }
+    }
+
+    fn prefs_appearance(&mut self, ui: &mut Ui) {
+        gtk::section(ui, &tr("Background"), |ui| {
+            let mut c = self.prefs.bg_rgb8();
+            let (mut changed, mut picked) = (false, false);
+            gtk::split_row(
+                ui,
+                80.0,
+                |ui| {
+                    let r = gtk::radio(ui, !self.prefs.smart_bg, &format!("{}:", tr("Use this colour as background")), true);
+                    if r.on_hover_text(tr("Always use this selected colour as the background colour.")).clicked() {
+                        self.prefs.smart_bg = false;
+                        changed = true;
+                    }
+                },
+                |ui| picked = color_button(ui, &mut c),
+            );
+            let r = gtk::radio(ui, self.prefs.smart_bg, &tr("Use dynamic background colour."), true);
+            if r.on_hover_text(tr("Automatically pick a background colour that fits the viewed image.")).clicked() {
+                self.prefs.smart_bg = true;
+                changed = true;
+            }
+            if changed || picked {
+                self.prefs.bg_colour = (c[0] as u16 * 257, c[1] as u16 * 257, c[2] as u16 * 257);
+                self.refresh_bg();
+            }
+        });
+        gtk::section(ui, &tr("Thumbnails"), |ui| {
+            let mut v = self.prefs.thumbnail_size as f64;
+            if spin_row(ui, "Thumbnail size (in pixels)", "", &mut v, 20.0, 128.0, 1.0, 0, 80.0) {
+                self.prefs.thumbnail_size = v as u32;
+                self.thumbbar_clear();
+                self.draw_image(false, false);
+            }
+            if gtk::check(ui, &mut self.prefs.show_page_numbers_on_thumbnails, &tr("Show page numbers on thumbnails."), true).changed() {
+                self.thumbbar_clear();
+            }
+        });
+        gtk::section(ui, &tr("Magnifying Glass"), |ui| {
+            let mut v = self.prefs.lens_size as f64;
+            if spin_row(ui, "Magnifying glass size (in pixels)", "Set the size of the magnifying glass. It is a square with a side of this many pixels.", &mut v, 50.0, 400.0, 1.0, 0, 80.0) {
+                self.prefs.lens_size = v as u32;
+            }
+            let mut v = self.prefs.lens_magnification as f64;
+            if spin_row(ui, "Magnification factor", "Set the magnification factor of the magnifying glass.", &mut v, 1.1, 10.0, 0.1, 1, 80.0) {
+                self.prefs.lens_magnification = v as f32;
+            }
+        });
+        let mut redraw = false;
+        gtk::section(ui, &tr("Image scaling"), |ui| {
+            redraw |= check_tip(ui, &mut self.prefs.stretch, "Stretch small images.", "Stretch images to a size that is larger than their original size if the current zoom mode requests it. If this preference is unset, images are never scaled to be larger than their original size.");
+        });
+        gtk::section(ui, &tr("Transparency"), |ui| {
+            redraw |= check_tip(ui, &mut self.prefs.checkered_bg_for_transparent_images, "Use checkered background for transparent images.", "Use a grey checkered background for transparent images. If this preference is unset, the background is plain white instead.");
+        });
+        if redraw {
+            self.draw_image(false, false);
+        }
+    }
+
+    fn prefs_behaviour(&mut self, ui: &mut Ui) {
+        let p = &mut self.prefs;
+        let mut redraw = false;
+        gtk::section(ui, &tr("Scroll"), |ui| {
+            check_tip(ui, &mut p.smart_space_scroll, "Use smart space key scrolling.", "Use smart scrolling with the space key. Normally the space key scrolls only right down (or up when shift is pressed), but with this preference set it also scrolls sideways and so tries to follow the natural reading order of the comic book.");
+            check_tip(ui, &mut p.flip_with_wheel, "Flip pages when scrolling off the edges of the page.", "Flip pages when scrolling \"off the page\" with the scroll wheel or with the arrow keys. It takes three consecutive \"steps\" with the scroll wheel or the arrow keys for the pages to be flipped.");
+        });
+        gtk::section(ui, &tr("Double page mode"), |ui| {
+            check_tip(ui, &mut p.double_step_in_double_page_mode, "Flip two pages in double page mode.", "Flip two pages, instead of one, each time we flip pages in double page mode.");
+            redraw |= check_tip(ui, &mut p.no_double_page_for_wide_images, "Show only one wide image in double page mode.", "Display only one image in double page mode, if the image's width exceeds its height. The result of this is that scans that span two pages are displayed properly (i.e. alone) also in double page mode.");
+        });
+        gtk::section(ui, &tr("Files"), |ui| {
+            check_tip(ui, &mut p.auto_open_next_archive, "Automatically open the next archive.", "Automatically open the next archive in the directory when flipping past the last page, or the previous archive when flipping past the first page.");
+            check_tip(ui, &mut p.auto_load_last_file, "Automatically open the last viewed file on startup.", "Automatically open, on startup, the file that was open when Comix was last closed.");
+            check_tip(ui, &mut p.store_recent_file_info, "Store information about recently opened files.", "Add information about all files opened from within Comix to the shared recent files list.");
+            check_tip(ui, &mut p.create_thumbnails, "Store thumbnails for opened files.", "Store thumbnails for opened files according to the freedesktop.org specification. These thumbnails are shared by many other applications, such as most file managers.");
+        });
+        gtk::section(ui, &tr("Cache"), |ui| {
+            check_tip(ui, &mut p.cache, "Use a cache to speed up browsing.", "Cache the images that are next to the currently viewed image in order to speed up browsing. Since the speed improvements are quite big, it is recommended that you have this preference set, unless you are running short on free RAM.");
+        });
+        if redraw {
+            self.draw_image(false, false);
+        }
+    }
+
+    fn prefs_display(&mut self, ui: &mut Ui) {
+        let mut redraw = false;
+        gtk::section(ui, &tr("Default modes"), |ui| {
+            gtk::check(ui, &mut self.prefs.default_double_page, &tr("Use double page mode by default."), true);
+            gtk::check(ui, &mut self.prefs.default_fullscreen, &tr("Use fullscreen by default."), true);
+            gtk::check(ui, &mut self.prefs.default_manga_mode, &tr("Use manga mode by default."), true);
+            let items = [tr("Best fit mode"), tr("Fit width mode"), tr("Fit height mode"), tr("Manual zoom mode")];
+            let mut s = self.prefs.default_zoom_mode as usize;
+            gtk::split_row(ui, 200.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Default zoom mode"))); }, |ui| { let _ = gtk::combo(ui, "zoom", &mut s, &items, 200.0); });
+            self.prefs.default_zoom_mode = s as u8;
+        });
+        gtk::section(ui, &tr("Fullscreen"), |ui| {
+            redraw |= gtk::check(ui, &mut self.prefs.hide_all_in_fullscreen, &tr("Automatically hide all toolbars in fullscreen."), true).changed();
+        });
+        gtk::section(ui, &tr("Slideshow"), |ui| {
+            let mut v = self.prefs.slideshow_delay as f64 / 1000.0;
+            if spin_row(ui, "Slideshow delay (in seconds)", "", &mut v, 0.5, 3600.0, 0.1, 1, 200.0) {
+                self.prefs.slideshow_delay = (v * 1000.0).round() as u32;
+            }
+        });
+        gtk::section(ui, &tr("Comments"), |ui| {
+            let mut buf = self.dialogs.ext_buf.take().unwrap_or_else(|| self.prefs.comment_extensions.join(", "));
+            let mut done = false;
+            gtk::split_row(
+                ui,
+                200.0,
+                |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Comment extensions"))); },
+                |ui| {
+                    let r = gtk::entry(ui, "ext", &mut buf, 200.0);
+                    done = r.lost_focus();
+                    r.on_hover_text(tr("Treat all files found within archives, that have one of these file endings, as comments."));
+                },
+            );
+            self.dialogs.ext_buf = Some(buf);
+            if done {
+                self.commit_extensions();
+            }
+        });
+        gtk::section(ui, &tr("Rotation"), |ui| {
+            redraw |= check_tip(ui, &mut self.prefs.auto_rotate_from_exif, "Automatically rotate images according to their metadata.", "Automatically rotate images when an orientation is specified in the image metadata, such as in an Exif tag.");
+        });
+        gtk::section(ui, &tr("Language"), |ui| {
+            let mut items = vec![tr("Automatic")];
+            items.extend(i18n::LANGUAGES.iter().map(|l| l.1.to_string()));
+            let mut s = i18n::LANGUAGES.iter().position(|l| l.0 == self.prefs.language).map(|i| i + 1).unwrap_or(0);
+            gtk::split_row(ui, 200.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Language"))); }, |ui| {
+                if gtk::combo(ui, "lang", &mut s, &items, 200.0) {
+                    self.prefs.language = if s == 0 { "auto".into() } else { i18n::LANGUAGES[s - 1].0.into() };
+                }
+            });
+            gtk::wrapped_label(ui, &tr("Restart Comix to apply the language change."), gtk::font_italic(), 440.0);
+        });
+        if redraw {
+            self.draw_image(false, false);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_properties(&mut self, ctx: &Context) {
+        let Some((mut tab, mut pages)) = self.dialogs.props.take() else { return };
+        let tabs: Vec<String> = pages.iter().map(|p| p.tab.clone()).collect();
+        let mut close = false;
+        close |= window(ctx, "props", &tr("Properties"), vec2(620.0, 390.0), false, |ui| {
+            let mut c = false;
+            with_actions(
+                ui,
+                |ui| {
+                    gtk::notebook(ui, "props", &tabs, &mut tab, |ui, t| {
+                        let pg = &mut pages[t];
+                        let r = ui.max_rect().shrink(12.0);
+                        if pg.thumb.is_none() {
+                            pg.thumb = Some(upload(ui.ctx(), &format!("prop-{t}"), &pg.thumb_img));
+                        }
+                        let mut tw = 0.0;
+                        if let Some(tx) = &pg.thumb {
+                            let sz = tx.resolution_vec2();
+                            tw = sz.x + 12.0;
+                            ui.painter().image(tx.id(), Rect::from_min_size(r.min, sz), UV, Color32::WHITE);
+                        }
+                        let cx = ui.ctx().clone();
+                        let ir = Rect::from_min_max(pos2(r.left() + tw, r.top()), pos2(r.right(), r.top() + 130.0));
+                        gtk::info_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(ir)), ir.size(), |ui| {
+                            gtk::bold_label(ui, &gtk::ellipsize_middle(&cx, &pg.name, &gtk::font_bold(), ir.width() - 24.0));
+                            ui.add_space(6.0);
+                            for m in &pg.main {
+                                gtk::label(ui, m);
+                            }
+                        });
+                        let lw = pg.secondary.iter().map(|s| gtk::text_width(ui, &format!("{}:", s.0), gtk::font_bold())).fold(0.0, f32::max);
+                        let mut y = r.top() + 148.0;
+                        for (d, v) in &pg.secondary {
+                            let pa = ui.painter();
+                            pa.text(pos2(r.left() + lw, y), Align2::RIGHT_TOP, format!("{d}:"), gtk::font_bold(), FG);
+                            let v = gtk::ellipsize_middle(&cx, v, &gtk::font(), r.width() - lw - 10.0);
+                            pa.text(pos2(r.left() + lw + 10.0, y), Align2::LEFT_TOP, v, gtk::font(), FG);
+                            y += 23.0;
+                        }
+                    })
+                },
+                |_| {},
+                |ui| c = gtk::button(ui, self.icons.get("stop"), &trm("_Close"), true).clicked(),
+            );
+            close |= c;
+        });
+        if !close {
+            self.dialogs.props = Some((tab, pages));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_comments(&mut self, ctx: &Context) {
+        let Some((mut tab, pages)) = self.dialogs.comments.take() else { return };
+        let tabs: Vec<String> = pages.iter().map(|p| p.0.clone()).collect();
+        let mut close = false;
+        close |= window(ctx, "comments", &tr("Comments"), vec2(600.0, 550.0), true, |ui| {
+            let mut c = false;
+            with_actions(
+                ui,
+                |ui| {
+                    gtk::notebook(ui, "comments", &tabs, &mut tab, |ui, t| {
+                        let r = ui.max_rect().shrink(8.0);
+                        let g = ui.painter().layout(pages[t].1.clone(), gtk::font_mono(), gtk::TEXT, r.width() - gtk::SCROLLBAR_W - 14.0);
+                        let h = g.size().y + 16.0;
+                        scrolled(ui, Id::unique(("comment", t)), r, gtk::BASE, h, 45.0, |ui, cr| {
+                            // Selectable, so text can be copied.
+                            let l = egui::Label::new(g).selectable(true);
+                            ui.put(Rect::from_min_size(cr.min + vec2(6.0, 6.0), vec2(cr.width() - 12.0, h - 16.0)), |ui: &mut Ui| {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(l)).inner
+                            });
+                        });
+                    })
+                },
+                |_| {},
+                |ui| c = gtk::button(ui, self.icons.get("stop"), &trm("_Close"), true).clicked(),
+            );
+            close |= c;
+        });
+        if !close {
+            self.dialogs.comments = Some((tab, pages));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_enhance(&mut self, ctx: &Context) {
+        if !self.dialogs.enhance_open {
+            return;
+        }
+        if self.dialogs.histogram_dirty {
+            self.dialogs.histogram_dirty = false;
+            self.dialogs.hist_tex = self.left_image.as_ref().map(|i| upload(ctx, "histogram", &imageops::draw_histogram(i, 170, 170, false)));
+        }
+        let mut e = self.enhancer;
+        let mut apply = false;
+        let mut close = false;
+        close |= window(ctx, "enhance", &tr("Enhance image"), vec2(360.0, 420.0), false, |ui| {
+            let (mut c, mut defaults) = (false, false);
+            with_actions(
+                ui,
+                |ui| {
+                    let r = ui.max_rect();
+                    let hr = Rect::from_center_size(pos2(r.center().x, r.top() + 88.0), vec2(262.0, 170.0));
+                    if let Some(t) = &self.dialogs.hist_tex {
+                        ui.painter().image(t.id(), hr, UV, Color32::WHITE);
+                    }
+                    ui.add_space(180.0);
+                    gtk::hsep(ui.painter(), r.left(), r.right(), ui.cursor().top());
+                    ui.add_space(8.0);
+                    let labels = [tr("Brightness"), tr("Contrast"), tr("Saturation"), tr("Sharpness")];
+                    let lw = labels.iter().map(|l| gtk::text_width(ui, l, gtk::font())).fold(0.0, f32::max) + 8.0;
+                    for (i, l) in labels.iter().enumerate() {
+                        let v = match i {
+                            0 => &mut e.brightness,
+                            1 => &mut e.contrast,
+                            2 => &mut e.saturation,
+                            _ => &mut e.sharpness,
+                        };
+                        let on = i != 1 || !e.autocontrast;
+                        ui.horizontal(|ui| {
+                            let (lr, _) = ui.allocate_exact_size(vec2(lw, 24.0), Sense::hover());
+                            gtk::text(ui.painter(), lr.right_center(), Align2::RIGHT_CENTER, &format!("{l}:"), gtk::font(), FG, on);
+                            let mut d = (*v as f64) - 1.0;
+                            let w = r.width() - lw - 12.0;
+                            let (ch, end) = gtk::hscale(ui, &format!("enh{i}"), &mut d, -1.0, 1.0, w, Some(2), on);
+                            if ch {
+                                *v = (d + 1.0) as f32;
+                            }
+                            apply |= end;
+                        });
+                    }
+                    ui.add_space(4.0);
+                    gtk::hsep(ui.painter(), r.left(), r.right(), ui.cursor().top());
+                    ui.add_space(8.0);
+                    apply |= check_tip(ui, &mut e.autocontrast, "Automatically adjust contrast.", "Automatically adjust contrast (both lightness and darkness), separately for each colour band.");
+                },
+                |_| {},
+                |ui| {
+                    c = gtk::button(ui, None, &tr("OK"), true).clicked();
+                    defaults = gtk::button(ui, None, &tr("Defaults"), true).clicked();
+                },
+            );
+            if defaults {
+                e = Default::default();
+                apply = true;
+            }
+            close |= c;
+        });
+        self.enhancer = e;
+        if apply {
+            self.draw_image(false, false);
+        }
+        self.dialogs.enhance_open = !close;
+    }
+
+    // ------------------------------------------------------------------
+    // Archive editor
+    // ------------------------------------------------------------------
+    fn start_edit(&mut self) -> EditState {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let src = self.fh.source();
+        std::thread::spawn(move || {
+            let to_src = |e: &Entry| -> Option<ImageSource> {
+                Some(match e {
+                    Entry::Disk(p) => ImageSource::Disk(p.clone()),
+                    Entry::InArchive(n) => ImageSource::Memory { name: n.clone(), data: src.bytes(e)? },
+                })
+            };
+            for e in &src.entries {
+                let msg = match to_src(e) {
+                    Some(s) => {
+                        let t = edit_thumb(&s);
+                        Loaded::Image(s, t)
+                    }
+                    None => Loaded::Failed,
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+            for e in &src.comments {
+                let _ = tx.send(to_src(e).map(Loaded::Other).unwrap_or(Loaded::Failed));
+            }
+            let _ = tx.send(Loaded::Done);
+        });
+        EditState { tab: 0, images: vec![], others: vec![], sel: BTreeSet::new(), sel_other: None, rx, loading: true, failed: 0, drag: None, menu: None, saving: None }
+    }
+
+    fn dlg_edit(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.dialogs.start_edit) && self.dialogs.edit.is_none() {
+            self.dialogs.edit = Some(self.start_edit());
+        }
+        let Some(mut st) = self.dialogs.edit.take() else { return };
+        while let Ok(l) = st.rx.try_recv() {
+            match l {
+                Loaded::Image(src, ci) => st.images.push(EditImg { src, tex: ctx.load_texture("edit", ci, TextureOptions::LINEAR) }),
+                Loaded::Other(s) => st.others.push(s),
+                Loaded::Failed => st.failed += 1,
+                Loaded::Done => st.loading = false,
+            }
+        }
+        if let Some(rx) = &st.saving {
+            match rx.try_recv() {
+                Ok(Ok(())) => return, // Saved: close the dialog.
+                Ok(Err(e)) => {
+                    st.saving = None;
+                    eprintln!("! {e}");
+                    self.dialogs.msg = Some(Msg {
+                        icon: "dialog-error",
+                        primary: tr("The new archive could not be saved!"),
+                        secondary: format!("{}\n{}", tr("The original files have not been removed."), e),
+                        buttons: Buttons::Close,
+                        entry: None,
+                        action: MainMsg::Info,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        let busy = st.loading || st.saving.is_some();
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let tabs = [tr("Images"), tr("Other files")];
+        let (mut save, mut import, mut close) = (false, false, false);
+        let mut tab = st.tab;
+        let blocked = self.dialogs.msg.is_some();
+        close |= window(ctx, "edit", &tr("Edit archive"), vec2(750.0, 600.0), true, |ui| {
+            if busy || blocked {
+                ui.disable();
+            }
+            let mut c = false;
+            let (failed, has_images) = (st.failed, !st.images.is_empty());
+            with_actions(
+                ui,
+                |ui| {
+                    gtk::notebook(ui, "edit", &tabs, &mut tab, |ui, t| if t == 0 { edit_images(ui, &mut st, &self.icons) } else { edit_others(ui, &mut st, &self.icons) });
+                },
+                |ui| {
+                    import = gtk::button(ui, self.icons.get("add"), &tr("Import"), !busy).clicked();
+                    if failed > 0 {
+                        gtk::label(ui, &fmt1("%d files could not be read and will be left out.", &failed));
+                    }
+                },
+                |ui| {
+                    save = gtk::button(ui, self.icons.get("save-as"), &tr("Save As"), !busy && has_images).clicked();
+                    c = gtk::button(ui, self.icons.get("stop"), &tr("Cancel"), true).clicked();
+                },
+            );
+            close |= c;
+        });
+        st.tab = tab;
+        if import {
+            for p in rfd::FileDialog::new().set_title(tr("Open")).pick_files().unwrap_or_default() {
+                let s = ImageSource::Disk(p.clone());
+                if crate::filehandler::is_image_file(&p) {
+                    let t = edit_thumb(&s);
+                    st.images.push(EditImg { src: s, tex: ctx.load_texture("edit", t, TextureOptions::LINEAR) });
+                } else {
+                    st.others.push(s);
+                }
+            }
+        }
+        if save {
+            let base = self.fh.get_path_to_base().unwrap_or_default();
+            let stem = if self.fh.archive_type.is_some() { base.file_stem() } else { base.file_name() };
+            let name = format!("{}.cbz", stem.unwrap_or_default().to_string_lossy());
+            let mut d = rfd::FileDialog::new().set_title(tr("Archives are stored as ZIP files.")).set_file_name(name).add_filter("ZIP", &["cbz", "zip"]);
+            if let Some(dir) = base.parent() {
+                d = d.set_directory(dir);
+            }
+            if let Some(out) = d.save_file() {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let imgs: Vec<_> = st.images.iter().map(|i| i.src.clone()).collect();
+                let others = st.others.clone();
+                std::thread::spawn(move || drop(tx.send(save_archive(&imgs, &others, &out))));
+                st.saving = Some(rx);
+            }
+        }
+        if !close || st.saving.is_some() {
+            self.dialogs.edit = Some(st);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_bookmarks(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.dialogs.bm_start) && self.dialogs.bm.is_none() {
+            // Newest first, like the menu.
+            self.dialogs.bm = Some((self.bookmarks.bookmarks.iter().rev().cloned().collect(), None));
+        }
+        let Some((mut list, mut sel)) = self.dialogs.bm.take() else { return };
+        let mut close = false;
+        close |= window(ctx, "bookmarks", &tr("Edit bookmarks"), vec2(520.0, 450.0), true, |ui| {
+            let (mut c, mut del) = (false, ui.input(|i| i.key_pressed(Key::Delete)));
+            let mut mv = 0i32;
+            let valid = sel.is_some();
+            let can_up = sel.is_some_and(|s| s > 0);
+            let can_down = sel.is_some_and(|s| s + 1 < list.len());
+            with_actions(
+                ui,
+                |ui| {
+                    let r = ui.max_rect();
+                    let pw = 80.0;
+                    let head = Rect::from_min_size(r.min, vec2(r.width(), 24.0));
+                    gtk::button_bg(ui.painter(), head, gtk::BtnState { sensitive: true, ..Default::default() }, 0.0);
+                    ui.painter().text(head.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, tr("Name"), gtk::font(), FG);
+                    ui.painter().text(pos2(head.right() - pw - 15.0, head.center().y), Align2::LEFT_CENTER, tr("Page"), gtk::font(), FG);
+                    let body = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max);
+                    let rh = 24.0;
+                    scrolled(ui, Id::unique("bm-list"), body, gtk::BASE, list.len() as f32 * rh, 48.0, |ui, cr| {
+                        for (i, b) in list.iter().enumerate() {
+                            let row = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
+                            if ui.interact(row, Id::unique(("bm", i)), Sense::click()).clicked() {
+                                sel = Some(i);
+                            }
+                            let on = sel == Some(i);
+                            list_row_bg(ui, row, i, on);
+                            let fg = if on { gtk::SEL_FG } else { FG };
+                            let ic = if b.archive_type.is_some() { "comix-archive" } else { "comix-image" };
+                            if let Some(t) = self.icons.get(ic) {
+                                ui.painter().image(t.id(), Rect::from_min_size(row.min + vec2(6.0, 4.0), vec2(16.0, 16.0)), UV, Color32::WHITE);
+                            }
+                            let n = gtk::ellipsize_middle(&ui.ctx().clone(), &b.name, &gtk::font(), row.width() - pw - 40.0);
+                            ui.painter().text(row.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, n, gtk::font(), fg);
+                            ui.painter().text(pos2(row.right() - pw, row.center().y), Align2::LEFT_CENTER, format!("{} / {}", b.page, b.numpages), gtk::font(), fg);
+                        }
+                    });
+                },
+                |ui| {
+                    if gtk::button(ui, None, &tr("Move up"), can_up).clicked() {
+                        mv = -1;
+                    }
+                    if gtk::button(ui, None, &tr("Move down"), can_down).clicked() {
+                        mv = 1;
+                    }
+                },
+                |ui| {
+                    c = gtk::button(ui, self.icons.get("stop"), &trm("_Close"), true).clicked();
+                    del |= gtk::button(ui, self.icons.get("remove"), &tr("Remove"), valid).clicked();
+                },
+            );
+            if let Some(s) = sel {
+                if del {
+                    list.remove(s);
+                    sel = if list.is_empty() { None } else { Some(s.min(list.len() - 1)) };
+                } else if mv != 0 {
+                    let t = (s as i32 + mv).clamp(0, list.len() as i32 - 1) as usize;
+                    list.swap(s, t);
+                    sel = Some(t);
+                }
+            }
+            close |= c;
+        });
+        if close {
+            self.bookmarks.bookmarks = list.into_iter().rev().collect();
+            self.bookmarks.save();
+        } else {
+            self.dialogs.bm = Some((list, sel));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_about(&mut self, ctx: &Context) {
+        let Some(mut tab) = self.dialogs.about else { return };
+        if self.dialogs.logo.is_none() {
+            let px = (200.0 * ctx.pixels_per_point()) as u32;
+            self.dialogs.logo = crate::icons::render_logo_svg(px).map(|i| ctx.load_texture("logo", i, TextureOptions::LINEAR));
+        }
+        let tabs = [tr("About"), tr("Credits")];
+        let mut close = false;
+        close |= window(ctx, "about", &tr("About"), vec2(620.0, 560.0), false, |ui| {
+            let mut c = false;
+            with_actions(
+                ui,
+                |ui| {
+                    gtk::notebook(ui, "about", &tabs, &mut tab, |ui, t| if t == 0 { self.about_page(ui) } else { credits_page(ui) });
+                },
+                |_| {},
+                |ui| c = gtk::button(ui, self.icons.get("stop"), &trm("_Close"), true).clicked(),
+            );
+            close |= c;
+        });
+        self.dialogs.about = (!close).then_some(tab);
+    }
+
+    fn about_page(&self, ui: &mut Ui) {
+        let r = ui.max_rect();
+        if let Some(t) = &self.dialogs.logo {
+            ui.painter().image(t.id(), Rect::from_center_size(pos2(r.center().x, r.top() + 112.0), vec2(200.0, 200.0)), UV, Color32::WHITE);
+        }
+        // "Com" + "ix" + version, in the original colours.
+        let f = gtk::font_sized(27.0, true);
+        let grey = Color32::from_rgb(0x33, 0x33, 0x33);
+        let parts = [("Com", grey), ("ix", Color32::from_rgb(0x79, 0x94, 0x1b)), (concat!(" ", env!("CARGO_PKG_VERSION")), grey)];
+        let total: f32 = parts.iter().map(|p| gtk::text_width(ui, p.0, f.clone())).sum();
+        let mut x = r.center().x - total / 2.0;
+        for (s, c) in parts {
+            x = ui.painter().text(pos2(x, r.top() + 222.0), Align2::LEFT_TOP, s, f.clone(), c).right();
+        }
+        let mut y = r.top() + 272.0;
+        let mut line = |s: &str, f: egui::FontId, gap: f32| {
+            let mut job = egui::text::LayoutJob::simple(s.to_string(), f, FG, r.width() - 24.0);
+            job.halign = egui::Align::Center;
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(r.center().x, y), g.clone(), FG);
+            y += g.size().y + gap;
+        };
+        line(&tr("Comix is an image viewer specifically designed to handle comic books."), gtk::font(), 4.0);
+        line(&tr("It reads ZIP, RAR and tar archives, as well as plain image files."), gtk::font(), 14.0);
+        line(&tr("Comix is licensed under the GNU General Public License."), gtk::font(), 14.0);
+        line("Copyright © 2005-2009 Pontus Ekberg", gtk::font_small(), 3.0);
+        line("Copyright © 2026 Sebastian Sotomontes", gtk::font_small(), 12.0);
+        line("http://comix.sourceforge.net", gtk::font_small(), 0.0);
+    }
+
+    // ------------------------------------------------------------------
+    fn dlg_maintenance(&mut self, ctx: &Context) {
+        let Some(mut m) = self.dialogs.maint.take() else { return };
+        let base = thumbnail::thumb_base();
+        let mut close = false;
+        let mut start = false;
+        close |= window(ctx, "maint", &tr("Thumbnail maintenance"), vec2(560.0, 350.0), false, |ui| {
+            let mut c = false;
+            let running = m.run.is_some();
+            with_actions(
+                ui,
+                |ui| {
+                    let w = ui.max_rect().width();
+                    gtk::styled_label(ui, &tr("Cleanup thumbnails"), gtk::font_sized(15.6, true), FG, true);
+                    ui.add_space(4.0);
+                    let r = ui.max_rect();
+                    gtk::hsep(ui.painter(), r.left(), r.right(), ui.cursor().top());
+                    ui.add_space(8.0);
+                    gtk::wrapped_label(ui, &tr("Thumbnails for files (such as image files and comic book archives) are stored in your home directory. Many different applications use and create these thumbnails, but sometimes thumbnails remain even though the original files have been removed - wasting space. This dialog can cleanup your stored thumbnails by removing orphaned and outdated thumbnails."), gtk::font_italic(), w);
+                    ui.add_space(10.0);
+                    let rows = [
+                        (tr("Thumbnail directory"), base.display().to_string()),
+                        (tr("Total number of thumbnails"), m.count.to_string()),
+                        (tr("Total size of thumbnails"), format_mib(m.size)),
+                    ];
+                    bold_rows(ui, &rows);
+                    ui.add_space(10.0);
+                    gtk::wrapped_label(ui, &tr("Do you want to cleanup orphaned and outdated thumbnails now?"), gtk::font_italic(), w);
+                },
+                |_| {},
+                |ui| {
+                    start = gtk::button(ui, self.icons.get("clear"), &tr("Cleanup"), !running).clicked();
+                    c = gtk::button(ui, self.icons.get("stop"), &trm("_Close"), !running).clicked();
+                },
+            );
+            close |= c;
+        });
+        if start {
+            let p = Arc::new(Mutex::new(CleanProgress::default()));
+            let (p2, b2) = (p.clone(), base.clone());
+            std::thread::spawn(move || thumbnail::cleanup(&b2, &p2));
+            m.run = Some(p);
+        }
+        if let Some(run) = &m.run {
+            let g = run.lock().unwrap().clone();
+            let frac = if g.total > 0 { g.done as f32 / g.total as f32 } else { 0.0 };
+            let rows = [(tr("Number of removed thumbnails"), g.removed.to_string()), (tr("Total size of removed thumbnails"), format_mib(g.bytes))];
+            let last = if g.last.is_empty() { String::new() } else { fmt1("Removed thumbnail for '%s'", &g.last) };
+            if progress_window(ctx, &self.icons, &tr("Removing thumbnails"), &rows, frac, &last) {
+                run.lock().unwrap().cancel = true;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            if g.finished {
+                (m.count, m.size) = thumbnail::count(&base);
+                m.run = None;
+            }
+        }
+        if !close || m.run.is_some() {
+            self.dialogs.maint = Some(m);
+        }
+    }
+}
+
+/// "Adding books" / "Removing thumbnails" progress dialog. True = Stop.
+pub fn progress_window(ctx: &Context, icons: &Icons, title: &str, rows: &[(String, String)], frac: f32, last: &str) -> bool {
+    let mut stop = false;
+    let closed = window(ctx, "progress", title, vec2(420.0, 140.0 + rows.len() as f32 * 18.0), false, |ui| {
+        with_actions(
+            ui,
+            |ui| {
+                bold_rows(ui, rows);
+                ui.add_space(6.0);
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                gtk::progress_bar(ui.painter(), r, frac);
+                ui.add_space(4.0);
+                let s = gtk::ellipsize_middle(&ui.ctx().clone(), last, &gtk::font_italic(), r.width());
+                gtk::italic_label(ui, &s);
+            },
+            |_| {},
+            |ui| stop = gtk::button(ui, icons.get("stop"), &tr("Stop"), true).clicked(),
+        );
+    });
+    stop || closed
+}
+
+fn bold_rows(ui: &mut Ui, rows: &[(String, String)]) {
+    let lw = rows.iter().map(|r| gtk::text_width(ui, &format!("{}:", r.0), gtk::font_bold())).fold(0.0, f32::max);
+    for (d, v) in rows {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        ui.painter().text(pos2(r.left() + lw, r.center().y), Align2::RIGHT_CENTER, format!("{d}:"), gtk::font_bold(), FG);
+        let v = gtk::ellipsize_middle(&ui.ctx().clone(), v, &gtk::font(), r.width() - lw - 10.0);
+        ui.painter().text(pos2(r.left() + lw + 10.0, r.center().y), Align2::LEFT_CENTER, v, gtk::font(), FG);
+    }
+}
+
+/// Row background with GTK's "rules hint" stripes.
+pub fn list_row_bg(ui: &Ui, row: Rect, i: usize, selected: bool) {
+    if selected {
+        gtk::grad_rect(ui.painter(), row, 0.0, shade(gtk::SEL_BG, 1.04), shade(gtk::SEL_BG, 0.94));
+    } else if i % 2 == 1 {
+        gtk::fill(ui.painter(), row, BG);
+    }
+}
+
+fn check_tip(ui: &mut Ui, v: &mut bool, label: &str, tip: &str) -> bool {
+    let r = gtk::check(ui, v, &tr(label), true);
+    let ch = r.changed();
+    r.on_hover_text(tr(tip));
+    ch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spin_row(ui: &mut Ui, label: &str, tip: &str, v: &mut f64, min: f64, max: f64, step: f64, digits: usize, w: f32) -> bool {
+    let mut ch = false;
+    gtk::split_row(
+        ui,
+        w,
+        |ui| {
+            let r = gtk::label(ui, &format!("{}:", tr(label)));
+            if !tip.is_empty() {
+                r.on_hover_text(tr(tip));
+            }
+        },
+        |ui| ch = gtk::spin(ui, label, v, min, max, step, digits, w),
+    );
+    ch
+}
+
+/// gtk.ColorButton with a colour picker popup.
+fn color_button(ui: &mut Ui, c: &mut [u8; 3]) -> bool {
+    let id = Id::unique("color-button");
+    let (r, resp) = ui.allocate_exact_size(vec2(78.0, 27.0), Sense::click());
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    gtk::button_bg(ui.painter(), r, gtk::BtnState { hover: resp.hovered(), pressed: open, sensitive: true, ..Default::default() }, 3.0);
+    let sw = r.shrink2(vec2(15.0, 7.0));
+    ui.painter().rect_filled(sw, CornerRadius::ZERO, Color32::from_rgb(c[0], c[1], c[2]));
+    gtk::shadow_in(ui.painter(), sw);
+    if resp.clicked() {
+        open = !open;
+    }
+    let mut changed = false;
+    if open {
+        let ctx = ui.ctx().clone();
+        let a = egui::Area::new(id.with("area")).order(egui::Order::Foreground).pivot(Align2::RIGHT_TOP).fixed_pos(r.right_bottom()).show(&ctx, |ui| {
+            egui::Frame::NONE.fill(BG).stroke(egui::Stroke::new(1.0, shade(BG, 0.55))).inner_margin(8.0).show(ui, |ui| {
+                ui.spacing_mut().slider_width = 220.0;
+                let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+                if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
+                    *c = [col.r(), col.g(), col.b()];
+                    changed = true;
+                }
+            });
+        });
+        if a.response.clicked_elsewhere() && !resp.clicked() {
+            open = false;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, open));
+    changed
+}
+
+fn credits_page(ui: &mut Ui) {
+    let people = [
+        ("Sebastian Sotomontes", "Revival, Rust port and maintenance"),
+        ("Pontus Ekberg", "Original author (2005-2009)"),
+        ("Emfox Zhou", "Simplified Chinese translation"),
+        ("Xie Yanbo", "Simplified Chinese translation"),
+        ("Manuel Quiñones", "Spanish translation"),
+        ("Marcelo Góes", "Brazilian Portuguese translation"),
+        ("Christoph Wolk", "German translation and Nautilus thumbnailer"),
+        ("Raimondo Giammanco", "Italian translation"),
+        ("GhePeU", "Italian translation"),
+        ("Arthur Nieuwland", "Dutch translation"),
+        ("Achraf Cherti", "French translation"),
+        ("Benoît H.", "French translation"),
+        ("Kamil Leduchowski", "Polish translation"),
+        ("Darek Jakoniuk", "Polish translation"),
+        ("Paul Chatzidimitriou", "Greek translation"),
+        ("Carles Escrig Royo", "Catalan translation"),
+        ("Hsin-Lin Cheng", "Traditional Chinese translation"),
+        ("Wayne Su", "Traditional Chinese translation"),
+        ("Mamoru Tasaka", "Japanese translation"),
+        ("Ernő Drabik", "Hungarian translation"),
+        ("Artyom Smirnov", "Russian translation"),
+        ("Adrian C.", "Croatian translation"),
+        ("김민기", "Korean translation"),
+        ("Maryam Sanaat", "Persian translation"),
+        ("Andhika Padmawan", "Indonesian translation"),
+        ("Jan Nekvasil", "Czech translation"),
+        ("Victor Castillejo", "Icon design"),
+    ];
+    let r = ui.max_rect().shrink(5.0);
+    let rh = 23.0;
+    scrolled(ui, Id::unique("credits"), r, BG, people.len() as f32 * rh + 10.0, 46.0, |ui, cr| {
+        for (i, (n, d)) in people.iter().enumerate() {
+            let y = cr.top() + 8.0 + i as f32 * rh;
+            ui.painter().text(pos2(cr.left() + 185.0, y), Align2::RIGHT_TOP, format!("{n}:"), gtk::font_bold(), FG);
+            ui.painter().text(pos2(cr.left() + 195.0, y), Align2::LEFT_TOP, tr(d), gtk::font(), FG);
+        }
+    });
+}
+
+// --------------------------------------------------------------------------
+// Archive editor pages
+// --------------------------------------------------------------------------
+
+fn edit_thumb(s: &ImageSource) -> ColorImage {
+    let d = s.read().and_then(|b| imageops::decode(&b)).unwrap_or_else(crate::filehandler::missing_image);
+    let t = imageops::add_border(&imageops::make_thumbnail(&d, 67, 100, 0), 1, [0x55, 0x55, 0x55, 255]);
+    ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw())
+}
+
+/// Write to a temporary file next to <out>, then move it into place, so a
+/// failure never damages an existing archive.
+pub fn save_archive(imgs: &[ImageSource], others: &[ImageSource], out: &Path) -> Result<(), String> {
+    let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let tmp: PathBuf = out.with_file_name(format!("tmp.{}.{}", std::process::id(), name));
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let r = archive::pack_zip(imgs, others, &tmp, &stem).and_then(|_| std::fs::rename(&tmp, out).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Update a multiple selection after a click.
+pub fn click_select(ui: &Ui, sel: &mut BTreeSet<usize>, i: usize) {
+    let m = ui.input(|i| i.modifiers);
+    if m.command {
+        if !sel.remove(&i) {
+            sel.insert(i);
+        }
+    } else if m.shift && !sel.is_empty() {
+        let a = *sel.iter().next().unwrap();
+        *sel = (a.min(i)..=a.max(i)).collect();
+    } else {
+        *sel = BTreeSet::from([i]);
+    }
+}
+
+fn remove_menu(ui: &Ui, st: &mut EditState, icons: &Icons) -> bool {
+    let Some((pos, mut ps)) = st.menu.take() else { return false };
+    let items = [Item::act(Act::Custom(0), tr("Remove from archive"), Some("remove"), "", true)];
+    match menu::show_popup(ui.ctx(), Id::unique("edit-menu"), pos, &items, icons, &mut ps, None) {
+        MenuResult::Act(_) => return true,
+        MenuResult::Close => {}
+        MenuResult::None => st.menu = Some((pos, ps)),
+    }
+    false
+}
+
+fn edit_images(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
+    let r = ui.max_rect();
+    let cell = vec2(82.0, 114.0);
+    let cols = (((r.width() - gtk::SCROLLBAR_W) / cell.x) as usize).max(1);
+    let rows = st.images.len().div_ceil(cols);
+    let mut drop_at = None;
+    scrolled(ui, Id::unique("edit-images"), r, gtk::BASE, rows as f32 * cell.y + 6.0, 60.0, |ui, cr| {
+        let ptr = ui.ctx().pointer_hover_pos();
+        for i in 0..st.images.len() {
+            let c = Rect::from_min_size(cr.min + vec2((i % cols) as f32 * cell.x + 3.0, (i / cols) as f32 * cell.y + 3.0), cell);
+            if !c.intersects(ui.clip_rect()) {
+                continue;
+            }
+            let resp = ui.interact(c, Id::unique(("edit-img", i)), Sense::click_and_drag());
+            if resp.clicked() {
+                click_select(ui, &mut st.sel, i);
+            }
+            if resp.secondary_clicked() {
+                if !st.sel.contains(&i) {
+                    st.sel = BTreeSet::from([i]);
+                }
+                st.menu = Some((resp.interact_pointer_pos().unwrap_or(c.center()), PopupState::default()));
+            }
+            if resp.drag_started() {
+                st.drag = Some(i);
+                st.sel = BTreeSet::from([i]);
+            }
+            if st.sel.contains(&i) {
+                gtk::selected_bg(ui.painter(), c.shrink(1.0), 2.0);
+            }
+            let sz = st.images[i].tex.resolution_vec2();
+            ui.painter().image(st.images[i].tex.id(), Rect::from_center_size(c.center(), sz), UV, Color32::WHITE);
+            if let (Some(_), Some(p)) = (st.drag, ptr) {
+                if c.contains(p) {
+                    let after = p.x > c.center().x;
+                    let x = if after { c.right() } else { c.left() };
+                    gtk::vline(ui.painter(), x, c.top() + 4.0, c.bottom() - 4.0, Color32::BLACK);
+                    drop_at = Some(i + after as usize);
+                }
+            }
+            resp.on_hover_text(st.images[i].src.display_name());
+        }
+    });
+    if st.drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        let from = st.drag.take().unwrap();
+        if let Some(mut to) = drop_at {
+            let it = st.images.remove(from);
+            if to > from {
+                to -= 1;
+            }
+            st.images.insert(to, it);
+            st.sel = BTreeSet::from([to]);
+        }
+    }
+    let del = ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Delete));
+    if remove_menu(ui, st, icons) || del {
+        for i in std::mem::take(&mut st.sel).into_iter().rev() {
+            st.images.remove(i);
+        }
+    }
+}
+
+fn edit_others(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
+    let full = ui.max_rect();
+    let note = ui.painter().layout(tr("Please note that the only files that are automatically added to this list are those files in archives that Comix recognizes as comments."), gtk::font(), FG, full.width() - 20.0);
+    let nh = note.size().y + 20.0;
+    ui.painter().galley(pos2(full.left() + 10.0, full.bottom() - nh + 10.0), note, FG);
+    let r = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - nh));
+    let rh = 23.0;
+    scrolled(ui, Id::unique("edit-others"), r, gtk::BASE, st.others.len() as f32 * rh, 46.0, |ui, cr| {
+        for i in 0..st.others.len() {
+            let row = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
+            let resp = ui.interact(row, Id::unique(("edit-oth", i)), Sense::click());
+            if resp.clicked() || resp.secondary_clicked() {
+                st.sel_other = Some(i);
+            }
+            if resp.secondary_clicked() {
+                st.menu = Some((resp.interact_pointer_pos().unwrap_or(row.center()), PopupState::default()));
+            }
+            let on = st.sel_other == Some(i);
+            list_row_bg(ui, row, i, on);
+            let fg = if on { gtk::SEL_FG } else { FG };
+            ui.painter().text(row.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, st.others[i].display_name(), gtk::font(), fg);
+            ui.painter().text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, format!("{:.1} KiB", st.others[i].size() as f64 / 1024.0), gtk::font(), fg);
+        }
+    });
+    let del = ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Delete));
+    if remove_menu(ui, st, icons) || del {
+        if let Some(i) = st.sel_other.take().filter(|i| *i < st.others.len()) {
+            st.others.remove(i);
+        }
+    }
+}
+
+/// Bring a secondary window to the front.
+pub fn focus_window(ctx: &Context, name: &str) {
+    ctx.send_viewport_cmd_to(ViewportId::from_hash_of(("comix", name)), ViewportCommand::Focus);
+}
