@@ -3,7 +3,7 @@
 El visor de cómics Comix, reescrito en Rust para que funcione en los equipos
 de hoy. Conserva la interfaz, los iconos y los atajos de la versión 4 de 2009.
 
-**[Descargar para Windows](https://github.com/Softsoto/Comix/releases/latest)** · portable, no necesita instalación
+**[Descargar para Windows o Linux](https://github.com/Softsoto/Comix/releases/latest)** · en Windows es portable, no necesita instalación
 
 ![Ventana principal](images/visor.png)
 
@@ -50,7 +50,20 @@ así que Windows SmartScreen puede mostrar un aviso la primera vez.
 Los RAR se leen con el `tar.exe` incluido en Windows 10 y 11. Si no puede con
 alguno, Comix prueba con WinRAR o 7-Zip cuando están instalados.
 
-También acepta la línea de órdenes:
+## Linux
+
+Descarga `Comix-5.0.0-linux-x64.tar.gz` (x86-64, glibc 2.35 o posterior:
+Ubuntu 22.04, Debian 12, Fedora 36 o más recientes). Para instalarlo en tu
+usuario, con su entrada en el menú de aplicaciones:
+
+    tar xzf Comix-5.0.0-linux-x64.tar.gz
+    cd Comix-5.0.0-linux-x64
+    ./install.sh            # ./install.sh --uninstall para quitarlo
+
+Funciona con X11 y Wayland. Los RAR necesitan `bsdtar` (paquete
+`libarchive-tools`), `unrar` o `7z`.
+
+## Línea de órdenes
 
     comix [-f | --fullscreen] [-l | --library] [RUTA]
 
@@ -59,8 +72,9 @@ También acepta la línea de órdenes:
     cargo build --release
     cargo test
 
-El código está preparado para Linux, pero todavía no se ha probado allí. Los
-RAR necesitan `bsdtar`, `unrar` o `7z`. Las pruebas de interfaz no abren
+En Linux hacen falta además las cabeceras de X11, Wayland y OpenGL; la lista
+está en `.github/workflows/linux.yml`, que compila, pasa las pruebas y abre
+Comix en una pantalla virtual en cada cambio. Las pruebas de interfaz no abren
 ventanas ni usan la GPU: dejan capturas en `target/ui`.
 
 ## Créditos y licencia
