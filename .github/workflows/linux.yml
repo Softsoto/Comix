@@ -1,0 +1,78 @@
+# Builds, tests and packages Comix on Linux, and opens it on a virtual
+# screen (Xvfb, software OpenGL) to check that it really starts.
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-0 \
+            libwayland-dev libgl1-mesa-dev libgl1-mesa-dri libegl1 \
+            libarchive-tools xvfb x11-apps imagemagick
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Start on a virtual screen
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          LANG: es_ES.UTF-8
+        run: |
+          set -e
+          ./target/release/comix --help
+          mkdir -p shots
+          Xvfb :99 -screen 0 1280x900x24 & sleep 2
+          export DISPLAY=:99
+          unset WAYLAND_DISPLAY
+          shoot() {
+            ./target/release/comix "$@" > shots/log.txt 2>&1 & pid=$!
+            sleep 10
+            kill -0 $pid || { cat shots/log.txt; echo "Comix se cerró solo"; exit 1; }
+            xwd -root -silent | convert xwd:- "shots/$name.png"
+            kill $pid; wait $pid || true
+          }
+          name=visor shoot tests/fixtures/prueba-rar5.cbr
+          name=biblioteca shoot -l
+          ls -l shots
+
+      - name: Package
+        run: |
+          set -e
+          d=Comix-5.0.0-linux-x64
+          mkdir -p $d
+          cp target/release/comix packaging/linux/comix.desktop packaging/linux/install.sh \
+             assets/icons/comix/comix.svg README.md COPYING THIRD-PARTY.txt $d/
+          chmod +x $d/comix $d/install.sh
+          tar czf $d.tar.gz $d
+          sha256sum $d.tar.gz > $d.tar.gz.sha256
+          ldd $d/comix
+          objdump -T $d/comix | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comix-linux
+          path: |
+            Comix-5.0.0-linux-x64.tar.gz
+            Comix-5.0.0-linux-x64.tar.gz.sha256
+            shots/*.png
