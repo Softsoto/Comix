@@ -269,7 +269,9 @@ impl App {
                 self.clear();
                 return;
             }
+            eprintln!("comix: {}: {m}", path.display());
             self.set_message(m);
+            self.msg_sticky = true;
             if !self.fh.file_loaded {
                 self.clear();
             }
