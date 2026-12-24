@@ -310,7 +310,7 @@ fn rar_commands(path: &Path, pw: Option<&str>) -> Vec<Command> {
 /// True if a RAR tool's messages say that the archive is encrypted.
 fn mentions_password(out: &[u8]) -> bool {
     let s = String::from_utf8_lossy(out).to_lowercase();
-    ["password", "encrypt", "passphrase", "contraseña"].iter().any(|w| s.contains(w))
+    ["password", "crypt", "passphrase", "contraseña"].iter().any(|w| s.contains(w))
 }
 
 /// Unpack the RAR archive at <path>, or return it if it was the last one.
@@ -341,8 +341,11 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
             encrypted = true;
             continue;
         }
-        // A damaged archive still shows the pages that could be unpacked.
-        if out.status.success() || !d.files.is_empty() {
+        // A damaged archive still shows the pages that could be unpacked;
+        // only empty files (what libarchive leaves of encrypted entries)
+        // mean that this program could not read it.
+        let some_data = d.files.values().any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
+        if some_data || (out.status.success() && d.files.is_empty()) {
             let d = Arc::new(d);
             *LAST_RAR.lock().unwrap() = Some(d.clone());
             return Ok(d);
