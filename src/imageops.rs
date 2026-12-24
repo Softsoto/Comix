@@ -93,17 +93,110 @@ fn anim_frames(bytes: &[u8], fmt: Option<image::ImageFormat>) -> Vec<(RgbaImage,
     if out.len() < 2 { vec![] } else { out }
 }
 
+/// Colour management (embedded ICC profiles, CMYK) on or off.
+static COLOR_MANAGEMENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_color_management(on: bool) {
+    COLOR_MANAGEMENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Register the JPEG XL decoder with the image crate (once).
+pub fn init_codecs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        jxl_oxide::integration::register_image_decoding_hook();
+    });
+}
+
+/// True for the two signatures of JPEG XL (bare codestream and container).
+pub fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(&[0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+}
+
+/// Pages can be big (scans at 600 dpi, long webtoon strips): allow up to
+/// 4 GiB per image instead of the image crate's 512 MiB.
+fn limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_alloc = Some(4 << 30);
+    l
+}
+
+/// Convert <img> from the colours of its ICC profile to sRGB.
+fn to_srgb(img: &mut RgbaImage, icc: &[u8]) {
+    let Some(src) = qcms::Profile::new_from_slice(icc, false) else { return };
+    if src.is_sRGB() {
+        return;
+    }
+    let mut dst = qcms::Profile::new_sRGB();
+    dst.precache_output_transform();
+    if let Some(t) = qcms::Transform::new(&src, &dst, qcms::DataType::RGBA8, qcms::Intent::Perceptual) {
+        t.apply(img);
+    }
+}
+
+/// CMYK JPEG (print scans): the image crate converts it without its
+/// profile, which gives dull or wrong colours. Decode it here instead.
+fn decode_cmyk_jpeg(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    d.read_info().ok()?;
+    let info = d.info()?;
+    if info.pixel_format != jpeg_decoder::PixelFormat::CMYK32 {
+        return None;
+    }
+    let mut px = d.decode().ok()?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let icc = d.icc_profile();
+    if let Some(src) = icc.as_deref().and_then(|p| qcms::Profile::new_from_slice(p, false)) {
+        let mut dst = qcms::Profile::new_sRGB();
+        dst.precache_output_transform();
+        if let Some(t) = qcms::Transform::new_to(&src, &dst, qcms::DataType::CMYK, qcms::DataType::RGB8, qcms::Intent::Perceptual) {
+            // qcms writes RGB over the start of the CMYK buffer.
+            t.apply(&mut px);
+            let mut out = RgbaImage::new(w, h);
+            for (o, i) in out.pixels_mut().zip(px.chunks_exact(3)) {
+                *o = Rgba([i[0], i[1], i[2], 255]);
+            }
+            return Some(out);
+        }
+    }
+    // No usable profile: the simple conversion (jpeg-decoder gives the
+    // amount of ink, having undone the inversion of Adobe files).
+    let mut out = RgbaImage::new(w, h);
+    for (o, i) in out.pixels_mut().zip(px.chunks_exact(4)) {
+        let k = 255 - i[3] as u32;
+        let f = |c: u8| ((255 - c as u32) * k / 255) as u8;
+        *o = Rgba([f(i[0]), f(i[1]), f(i[2]), 255]);
+    }
+    Some(out)
+}
+
 pub fn decode(bytes: &[u8]) -> Option<Decoded> {
+    init_codecs();
     let fmt = image::guess_format(bytes).ok();
-    let dynimg = image::load_from_memory(bytes).ok()?;
-    let has_alpha = dynimg.color().has_alpha();
-    let img = dynimg.to_rgba8();
+    let cm = COLOR_MANAGEMENT.load(std::sync::atomic::Ordering::Relaxed);
+    let (img, has_alpha) = match (fmt == Some(image::ImageFormat::Jpeg) && cm).then(|| decode_cmyk_jpeg(bytes)).flatten() {
+        Some(img) => (img, false),
+        None => {
+            let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+            r.limits(limits());
+            let mut dec = r.into_decoder().ok()?;
+            let icc = if cm { image::ImageDecoder::icc_profile(&mut dec).ok().flatten() } else { None };
+            let dynimg = image::DynamicImage::from_decoder(dec).ok()?;
+            let has_alpha = dynimg.color().has_alpha();
+            let mut img = dynimg.to_rgba8();
+            if let Some(icc) = icc.filter(|p| p.len() > 128) {
+                to_srgb(&mut img, &icc);
+            }
+            (img, has_alpha)
+        }
+    };
     let frames = anim_frames(bytes, fmt);
+    let format_name = if is_jxl(bytes) { "JPEG XL".to_string() } else { fmt.map(format_name).unwrap_or_else(|| "?".into()) };
     Some(Decoded {
         img,
         has_alpha: has_alpha || !frames.is_empty(),
         implied_rotation: implied_rotation(bytes),
-        format_name: fmt.map(format_name).unwrap_or_else(|| "?".into()),
+        format_name,
         frames,
     })
 }
@@ -124,6 +217,7 @@ pub fn format_name(f: image::ImageFormat) -> String {
 
 /// Return (width, height) of an image without fully decoding it.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    init_codecs();
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?

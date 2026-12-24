@@ -292,7 +292,7 @@ impl LibraryWindow {
     }
 
     fn ask(&mut self, primary: &str, secondary: &str, buttons: Buttons, entry: Option<String>, action: LibMsg) {
-        self.msg = Some(Msg { icon: "dialog-question", primary: tr(primary), secondary: tr(secondary), buttons, entry, secret: false, action });
+        self.msg = Some(Msg { icon: "dialog-question", primary: tr(primary), secondary: tr(secondary), buttons, entry, secret: false, check: None, action });
     }
 
     fn remove_selected_from_collection(&mut self) {

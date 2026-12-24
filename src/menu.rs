@@ -76,6 +76,11 @@ pub enum Act {
     EditCommands,
     AutoRotate(u8),
     StatusField(u8),
+    // Added in 5.2 (requests sent to MComix).
+    Continuous,
+    GoToPage,
+    RandomPage,
+    Print,
 }
 
 /// An action the user can give keyboard shortcuts to.
@@ -102,6 +107,8 @@ pub const BINDINGS: &[Binding] = &[
     b!(Act::LastPage, "last_page", "_Last page", ["End"]),
     b!(Act::ForwardTen, "forward_ten", "Forward ten pages", ["Shift+PageDown"]),
     b!(Act::BackTen, "back_ten", "Back ten pages", ["Shift+PageUp"]),
+    b!(Act::GoToPage, "go_to_page", "_Go to page...", ["Ctrl+G"]),
+    b!(Act::RandomPage, "random_page", "_Random page", ["Ctrl+Shift+R"]),
     b!(Act::NextArchive, "next_archive", "Next archive", ["Ctrl+N"]),
     b!(Act::PreviousArchive, "previous_archive", "Previous archive", ["Ctrl+P"]),
     b!(Act::NextDirectory, "next_directory", "Next directory", ["Ctrl+Shift+N"]),
@@ -117,6 +124,7 @@ pub const BINDINGS: &[Binding] = &[
     b!(Act::FitManual, "fit_manual_mode", "M_anual zoom mode", ["A"]),
     b!(Act::Fullscreen, "fullscreen", "_Fullscreen", ["F", "F11"]),
     b!(Act::DoublePage, "double_page", "_Double page mode", ["D"]),
+    b!(Act::Continuous, "continuous", "_Continuous mode (webtoon)", ["V"]),
     b!(Act::MangaMode, "manga_mode", "_Manga mode", ["M"]),
     b!(Act::Lens, "lens", "Magnifying _glass", ["G"]),
     b!(Act::EnhanceImage, "enhance_image", "_Enhance image...", ["E"]),
@@ -142,6 +150,7 @@ pub const BINDINGS: &[Binding] = &[
     b!(Act::EditArchive, "edit_archive", "_Edit archive...", []),
     b!(Act::CopyPage, "copy_page", "_Copy page", ["Ctrl+C"]),
     b!(Act::SavePage, "extract_page", "_Save page as...", ["Ctrl+Shift+S"]),
+    b!(Act::Print, "print", "_Print page...", []),
     b!(Act::DeleteFile, "delete", "Move to _trash...", ["Delete"]),
     b!(Act::AddBookmark, "add_bookmark", "_Add bookmark", ["Ctrl+D"]),
     b!(Act::EditBookmarks, "edit_bookmarks", "_Edit bookmarks...", ["Ctrl+B"]),

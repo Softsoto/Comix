@@ -78,8 +78,8 @@ pub struct App {
     pub enhancer: Enhance,
 
     // Rendered page(s).
-    left_tex: Option<TextureHandle>,
-    right_tex: Option<TextureHandle>,
+    left_tex: Option<PageTex>,
+    right_tex: Option<PageTex>,
     /// Display sizes in physical pixels.
     left_size: Vec2,
     right_size: Vec2,
@@ -135,6 +135,19 @@ pub struct App {
     status_popup: Option<Pos2>,
     /// Keep the status message through the next redraw.
     msg_sticky: bool,
+
+    // Added in 5.2.
+    pub is_continuous: bool,
+    pub(crate) cont: continuous::Cont,
+    /// A click that turns the page unless it becomes a double click.
+    pending_click: Option<f64>,
+    /// Touch: where and when a one-finger swipe started; pinch zoom so far.
+    touch_start: Option<(u64, Pos2, Instant)>,
+    pinch: f32,
+    /// Files sent by another Comix (single window).
+    instance_rx: Option<crossbeam_channel::Receiver<crate::instance::Request>>,
+    #[cfg(windows)]
+    tray: Option<(crate::tray::Tray, crossbeam_channel::Receiver<crate::tray::TrayMsg>)>,
 }
 
 impl App {
@@ -165,6 +178,14 @@ impl App {
             status_size: String::new(),
             status_popup: None,
             msg_sticky: false,
+            is_continuous: prefs.default_continuous,
+            cont: Default::default(),
+            pending_click: None,
+            touch_start: None,
+            pinch: 1.0,
+            instance_rx: None,
+            #[cfg(windows)]
+            tray: None,
             prefs,
             fh: FileHandler::new(),
             icons,
@@ -208,7 +229,29 @@ impl App {
         if app.prefs.default_fullscreen || fullscreen {
             app.set_fullscreen(ctx, true);
         }
+        crate::prefs::set_temp_dir(&app.prefs.temp_dir);
+        imageops::set_color_management(app.prefs.color_management);
+        app.update_single_instance(ctx);
         app
+    }
+
+    /// Listen for other Comix processes when "only one window" is on.
+    pub fn update_single_instance(&mut self, ctx: &Context) {
+        if self.prefs.single_instance && self.instance_rx.is_none() {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let c = ctx.clone();
+            if crate::instance::listen(move |r| {
+                let _ = tx.send(r);
+                #[cfg(windows)]
+                crate::tray::show_window();
+                c.request_repaint();
+            }) {
+                self.instance_rx = Some(rx);
+            }
+        } else if !self.prefs.single_instance && self.instance_rx.is_some() {
+            crate::instance::release();
+            self.instance_rx = None;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -217,7 +260,8 @@ impl App {
 
     /// True if two pages are currently displayed.
     pub fn displayed_double(&self) -> bool {
-        self.is_double_page
+        !self.is_continuous
+            && self.is_double_page
             && !self.is_virtual_double_page
             && self.fh.file_loaded
             && self.fh.get_current_page() != self.fh.get_number_of_pages()
@@ -296,6 +340,7 @@ impl App {
         let mut m = crate::dialogs::Msg::new("dialog-question", tr("Enter the password"), secondary, crate::dialogs::Buttons::OkCancel, crate::dialogs::MainMsg::Password(path.to_path_buf(), page));
         m.entry = Some(String::new());
         m.secret = true;
+        m.check = Some((tr("Remember the password"), crate::secrets::recall(path).is_some()));
         self.dialogs.msg = Some(m);
     }
 
@@ -356,13 +401,37 @@ impl App {
     }
 
     pub fn next_page(&mut self) {
+        if self.is_continuous && self.fh.file_loaded {
+            let cur = self.fh.current_index();
+            if cur + 1 < self.fh.get_number_of_pages() {
+                self.fh.set_page(cur + 2);
+                self.cont.off = 0.0;
+                self.cont_scroll(0.0);
+                self.thumbbar.want_select_scroll = true;
+                return;
+            }
+        }
         let dd = self.displayed_double();
         let n = self.fh.next_page(dd, &self.prefs);
         self.handle_nav(n, false);
     }
 
     pub fn previous_page(&mut self) {
-        let n = self.fh.previous_page(self.is_double_page, &self.prefs);
+        if self.is_continuous && self.fh.file_loaded {
+            let cur = self.fh.current_index();
+            if self.cont.off > 0.5 || cur > 0 {
+                // To the top of this page, or of the one before.
+                if self.cont.off <= 0.5 {
+                    self.fh.set_page(cur);
+                }
+                self.cont.off = 0.0;
+                self.cont_scroll(0.0);
+                self.thumbbar.want_select_scroll = true;
+                return;
+            }
+        }
+        let dbl = self.is_double_page && !self.is_continuous;
+        let n = self.fh.previous_page(dbl, &self.prefs);
         self.handle_nav(n, true);
     }
 
@@ -373,7 +442,7 @@ impl App {
     }
 
     pub fn last_page(&mut self) {
-        if self.fh.last_page(self.is_double_page, &self.prefs) {
+        if self.fh.last_page(self.is_double_page && !self.is_continuous, &self.prefs) {
             self.new_page(false);
         }
     }
@@ -426,7 +495,9 @@ impl App {
             Act::Comments => loaded && self.fh.get_number_of_comments() > 0,
             Act::ZoomIn | Act::ZoomOut | Act::ZoomOriginal => loaded || self.zoom_mode == ZOOM_MODE_MANUAL,
             Act::Toolbar | Act::Menubar | Act::Statusbar | Act::Scrollbar | Act::Thumbnails => !self.prefs.hide_all,
-            Act::ForwardTen | Act::BackTen | Act::Refresh | Act::CopyPage | Act::SavePage | Act::Osd | Act::NextDirectory | Act::PreviousDirectory => loaded,
+            Act::ForwardTen | Act::BackTen | Act::Refresh | Act::CopyPage | Act::SavePage | Act::Osd | Act::NextDirectory | Act::PreviousDirectory | Act::Print => loaded,
+            Act::GoToPage | Act::RandomPage => loaded && self.fh.get_number_of_pages() > 1,
+            Act::DoublePage => !self.is_continuous,
             Act::NextArchive | Act::PreviousArchive => loaded && self.fh.archive_type.is_some(),
             Act::DeleteFile => loaded && self.fh.get_real_path().is_some(),
             Act::OpenWith(i) => loaded && self.prefs.openwith_commands.get(i).is_some_and(|c| !c.1.trim().is_empty()),
@@ -578,6 +649,49 @@ impl App {
                 self.draw_image(false, true);
             }
             Act::StatusField(f) => self.prefs.statusbar_fields ^= f,
+            Act::Continuous => self.set_continuous(!self.is_continuous),
+            Act::GoToPage => self.dialogs.open_goto(self.fh.get_current_page()),
+            Act::RandomPage => self.random_page(),
+            Act::Print => self.print_page(),
+        }
+    }
+
+    /// Show a page chosen at random (MComix #96), never the current one.
+    fn random_page(&mut self) {
+        let n = self.fh.get_number_of_pages();
+        if n < 2 {
+            return;
+        }
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let cur = self.fh.get_current_page();
+        let mut p = (h.finish() % (n as u64 - 1)) as usize + 1;
+        if p >= cur {
+            p += 1;
+        }
+        self.set_page(p);
+    }
+
+    /// Print the current page (MComix #77): Windows shows its print
+    /// dialog for images; Linux sends it to the default printer with lp.
+    fn print_page(&mut self) {
+        let cur = self.fh.get_current_page();
+        let d = self.fh.get_page(cur);
+        let dir = crate::prefs::temp_dir().join("comix-print");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = self.fh.get_page_name(cur).rsplit(['/', '\\']).next().unwrap_or("page").rsplit_once('.').map(|s| s.0.to_string()).unwrap_or_else(|| "page".into());
+        let path = dir.join(format!("{name}.png"));
+        let mut img = d.img.clone();
+        let rot = (self.prefs.rotation + if self.prefs.auto_rotate_from_exif { d.implied_rotation } else { 0 }) % 360;
+        img = imageops::rotate(img, rot);
+        if let Err(e) = img.save(&path) {
+            self.set_message(format!("{}: {e}", tr("The page could not be printed")));
+            return;
+        }
+        match crate::openwith::print_file(&path) {
+            Ok(()) => self.set_message(tr("The page was sent to the printer.")),
+            Err(e) => self.set_message(format!("{}: {e}", tr("The page could not be printed"))),
         }
     }
 
@@ -594,6 +708,13 @@ impl App {
         }
         self.manual_zoom = z.clamp(10.0, 1000.0);
         self.draw_image(false, true);
+    }
+
+    /// Decode the pages again (after a change of the colour settings).
+    pub fn reload_pages(&mut self) {
+        if self.fh.file_loaded {
+            self.refresh_file();
+        }
     }
 
     /// Read the file again from disk (it may have changed).
@@ -715,7 +836,7 @@ impl App {
         let image = match self.fh.get_page_entry(self.fh.get_current_page()) {
             Some(Entry::Disk(p)) => Some(p),
             _ => self.page_data().and_then(|(b, name)| {
-                let dir = std::env::temp_dir().join("comix-openwith");
+                let dir = crate::prefs::temp_dir().join("comix-openwith");
                 let _ = std::fs::create_dir_all(&dir);
                 let p = dir.join(if name.is_empty() { "page".into() } else { name });
                 std::fs::write(&p, b).ok().map(|_| p)
@@ -742,12 +863,16 @@ impl App {
 
     pub fn add_current_to_bookmarks(&mut self) {
         let Some(path) = self.fh.get_real_path() else { return };
+        let path = path.to_string_lossy().into_owned();
+        // Moving the bookmark of a book keeps its note.
+        let note = self.bookmarks.bookmarks.iter().find(|b| b.path == path).map(|b| b.note.clone()).unwrap_or_default();
         self.bookmarks.add(Bookmark {
             name: self.fh.get_pretty_current_filename(),
-            path: path.to_string_lossy().into_owned(),
+            path,
             page: self.fh.get_current_page(),
             numpages: self.fh.get_number_of_pages(),
             archive_type: self.fh.archive_type.map(|t| t.to_int()),
+            note,
         });
         self.bookmarks.save();
     }
@@ -761,7 +886,7 @@ impl App {
         d = d
             .add_filter(tr("All files"), &["*"])
             .add_filter(tr("All Archives"), crate::archive::ARCHIVE_EXTS)
-            .add_filter(tr("All images"), &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp"])
+            .add_filter(tr("All images"), &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp", "jxl"])
             .add_filter(tr("ZIP archives"), &["cbz", "zip"])
             .add_filter(tr("RAR archives"), &["cbr", "rar"])
             .add_filter(tr("Tar archives"), &["cbt", "tar", "gz", "tgz", "bz2", "tbz", "xz", "txz"])
@@ -921,6 +1046,7 @@ impl App {
                     self.i(Act::Refresh, "Re_fresh", Some("refresh")),
                     Item::Sep,
                     self.i(Act::SavePage, "_Save page as...", Some("save-as")),
+                    self.i(Act::Print, "_Print page...", None),
                     self.i(Act::EditArchive, "_Edit archive...", Some("edit")),
                     self.openwith_menu(),
                     self.i(Act::DeleteFile, "Move to _trash...", Some("delete")),
@@ -945,7 +1071,8 @@ impl App {
             2 => {
                 let mut v = vec![
                     Item::check(Act::Fullscreen, trm("_Fullscreen"), &self.keymap.accel(Act::Fullscreen), self.is_fullscreen, true),
-                    Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, true),
+                    Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, !self.is_continuous),
+                    Item::check(Act::Continuous, trm("_Continuous mode (webtoon)"), &self.keymap.accel(Act::Continuous), self.is_continuous, true),
                     Item::check(Act::MangaMode, trm("_Manga mode"), &self.keymap.accel(Act::MangaMode), self.is_manga_mode, true),
                     Item::Sep,
                 ];
@@ -982,6 +1109,8 @@ impl App {
                 Item::Sep,
                 self.i(Act::ForwardTen, "Forward ten pages", None),
                 self.i(Act::BackTen, "Back ten pages", None),
+                self.i(Act::GoToPage, "_Go to page...", Some("jump")),
+                self.i(Act::RandomPage, "_Random page", None),
                 Item::Sep,
                 self.i(Act::NextArchive, "Next archive", None),
                 self.i(Act::PreviousArchive, "Previous archive", None),
@@ -1024,8 +1153,11 @@ impl App {
             self.i(Act::PreviousPage, "_Previous page", Some("go-previous")),
             Item::Sep,
             Item::check(Act::Fullscreen, trm("_Fullscreen"), &self.keymap.accel(Act::Fullscreen), self.is_fullscreen, true),
-            Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, true),
+            Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, !self.is_continuous),
+            Item::check(Act::Continuous, trm("_Continuous mode (webtoon)"), &self.keymap.accel(Act::Continuous), self.is_continuous, true),
             Item::check(Act::MangaMode, trm("_Manga mode"), &self.keymap.accel(Act::MangaMode), self.is_manga_mode, true),
+            Item::Sep,
+            self.i(Act::GoToPage, "_Go to page...", Some("jump")),
             Item::Sep,
         ];
         v.extend(self.zoom_radios());
@@ -1060,6 +1192,26 @@ impl App {
             if let Some(a) = self.keymap.lookup(key, m) {
                 self.activate(ctx, a);
                 continue;
+            }
+            if self.is_continuous && self.fh.file_loaded {
+                let view = self.last_area_px.y;
+                match key {
+                    Key::ArrowDown => self.cont_scroll_flipping(50.0),
+                    Key::ArrowUp => self.cont_scroll_flipping(-50.0),
+                    Key::ArrowRight => self.hval += 50.0,
+                    Key::ArrowLeft => self.hval = (self.hval - 50.0).max(0.0),
+                    // Space: most of a screen; at the end, the next book.
+                    Key::Space => {
+                        let d = (view * 0.9).floor() * if shift { -1.0 } else { 1.0 };
+                        if !self.cont_scroll(d) {
+                            if shift { self.previous_page() } else { self.next_page() }
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(key, Key::ArrowDown | Key::ArrowUp | Key::ArrowRight | Key::ArrowLeft | Key::Space) {
+                    continue;
+                }
             }
             let best = self.zoom_mode == ZOOM_MODE_BEST;
             match key {
@@ -1304,7 +1456,10 @@ impl App {
     // ------------------------------------------------------------------
 
     fn render(&mut self, ctx: &Context, area_px: Vec2) {
-        let max_side = ctx.input(|i| i.max_texture_side).max(2048) as i64;
+        // Pages bigger than a texture are split in tiles (PageTex), so a
+        // huge scan can be seen at 100 %; the limit only stops runaway zoom.
+        let tile = ctx.input(|i| i.max_texture_side).max(2048) as u32;
+        let max_side = MAX_PAGE_SIDE as i64;
         let aw = area_px.x.max(1.0) as i64;
         let ah = area_px.y.max(1.0) as i64;
         let mut sw: i64 = if self.zoom_mode == ZOOM_MODE_HEIGHT { -1 } else { aw };
@@ -1401,8 +1556,8 @@ impl App {
             self.resolution = format!("{}x{} ({:.1}%), {}x{} ({:.1}%)", ldim.0, ldim.1, lp, rdim.0, rdim.1, rp);
             self.left_size = vec2(li.width() as f32, li.height() as f32);
             self.right_size = vec2(ri.width() as f32, ri.height() as f32);
-            self.left_tex = Some(upload(ctx, "page-left", &li));
-            self.right_tex = Some(upload(ctx, "page-right", &ri));
+            self.left_tex = Some(PageTex::new(ctx, "page-left", &li, tile));
+            self.right_tex = Some(PageTex::new(ctx, "page-right", &ri, tile));
             self.left_image = Some(li);
         } else {
             let d = self.fh.get_page(cur);
@@ -1413,6 +1568,12 @@ impl App {
                 sh = (self.manual_zoom * uy as f64 / 100.0) as i64;
                 if rot == 90 || rot == 270 {
                     std::mem::swap(&mut sw, &mut sh);
+                }
+                // At most 256 Mpx (1 GiB) on screen, however big the zoom.
+                let f = (MAX_PAGE_PIXELS as f64 / (sw.max(1) * sh.max(1)) as f64).sqrt();
+                if f < 1.0 {
+                    sw = (sw as f64 * f) as i64;
+                    sh = (sh as f64 * f) as i64;
                 }
                 sw = sw.min(max_side);
                 sh = sh.min(max_side);
@@ -1429,7 +1590,7 @@ impl App {
             self.resolution = format!("{}x{} ({:.1}%)", ux, uy, pct);
             self.left_size = vec2(img.width() as f32, img.height() as f32);
             self.right_size = Vec2::ZERO;
-            self.left_tex = Some(upload(ctx, "page-left", &img));
+            self.left_tex = Some(PageTex::new(ctx, "page-left", &img, tile));
             self.right_tex = None;
             self.left_image = Some(img);
         }
@@ -1918,6 +2079,9 @@ impl App {
     }
 
     fn main_area(&mut self, ui: &mut Ui, area: Rect, hscroll: Option<Rect>, vscroll: Option<Rect>) {
+        if self.is_continuous {
+            return self.cont_area(ui, area, hscroll, vscroll);
+        }
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let area_px = area.size() * ppp;
@@ -1953,13 +2117,11 @@ impl App {
         let base = snap(area.min, ppp);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         if let Some(t) = &self.left_tex {
-            let r = Rect::from_min_size(base + to_pt(origin_px.round()), to_pt(self.left_size));
-            p.image(t.id(), r, uv, Color32::WHITE);
+            t.paint(&p, base + to_pt(origin_px.round()), ppp);
         }
         if let Some(t) = &self.right_tex {
             let off = origin_px + vec2(self.left_size.x + self.gap(), 0.0);
-            let r = Rect::from_min_size(base + to_pt(off.round()), to_pt(self.right_size));
-            p.image(t.id(), r, uv, Color32::WHITE);
+            t.paint(&p, base + to_pt(off.round()), ppp);
         }
 
         // Scrollbars
@@ -1993,9 +2155,28 @@ impl App {
                 }
                 ctx.set_cursor_icon(CursorIcon::Move);
             }
-            if resp.clicked_by(egui::PointerButton::Primary) {
+            if resp.double_clicked_by(egui::PointerButton::Primary) && self.prefs.double_click_fullscreen {
+                // Double click: fullscreen on/off, without turning the page.
+                self.pending_click = None;
+                let on = !self.is_fullscreen;
+                self.set_fullscreen(&ctx, on);
+            } else if resp.clicked_by(egui::PointerButton::Primary) {
+                if self.prefs.double_click_fullscreen {
+                    // Wait to see if it becomes a double click.
+                    self.pending_click = Some(ctx.input(|i| i.time));
+                } else {
+                    self.next_page();
+                }
+            }
+            // Back/forward buttons of the mouse turn the pages.
+            let (back, fwd) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+            if back && resp.hovered() {
+                self.previous_page();
+            }
+            if fwd && resp.hovered() {
                 self.next_page();
             }
+            self.touch_gestures(&ctx, area);
             if resp.secondary_clicked() {
                 let pos = resp.interact_pointer_pos().unwrap_or(area.center());
                 self.open_menu = Some(OpenMenu::Context(pos));
@@ -2111,6 +2292,78 @@ impl App {
         }
     }
 
+    /// Touch screens (MComix #91): a quick sideways swipe turns the page
+    /// (when the page is not wider than the view), two fingers zoom.
+    fn touch_gestures(&mut self, ctx: &Context, area: Rect) {
+        let events: Vec<(u64, egui::TouchPhase, Pos2)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, *pos)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let fingers = ctx.input(|i| i.multi_touch().map(|m| m.num_touches).unwrap_or(0));
+        for (id, phase, pos) in events {
+            match phase {
+                egui::TouchPhase::Start if fingers <= 1 && area.contains(pos) => self.touch_start = Some((id, pos, Instant::now())),
+                egui::TouchPhase::End => {
+                    if let Some((sid, start, t)) = self.touch_start.take().filter(|s| s.0 == id) {
+                        let _ = sid;
+                        let d = pos - start;
+                        let far = d.x.abs() > (area.width() * 0.12).max(60.0) && d.x.abs() > d.y.abs() * 2.0;
+                        let can_scroll_x = self.h_upper() > 0.5 && !self.is_continuous;
+                        if far && t.elapsed() < Duration::from_millis(800) && !can_scroll_x {
+                            // Swiping to the left shows the next page (the
+                            // other way round in manga mode).
+                            if (d.x < 0.0) != self.is_manga_mode { self.next_page() } else { self.previous_page() }
+                            self.pending_click = None;
+                        }
+                    }
+                }
+                egui::TouchPhase::Cancel => self.touch_start = None,
+                _ => {}
+            }
+        }
+        if let Some(m) = ctx.input(|i| i.multi_touch()) {
+            if m.num_touches >= 2 {
+                self.touch_start = None;
+                self.pinch *= m.zoom_delta;
+                // Zoom in steps, so the page is not redrawn on every frame.
+                if (self.pinch - 1.0).abs() > 0.08 && self.fh.file_loaded {
+                    self.zoom_by(self.pinch as f64);
+                    self.pinch = 1.0;
+                }
+            }
+        } else {
+            self.pinch = 1.0;
+        }
+    }
+
+    /// Notification area (Windows): hide the window there when it is
+    /// minimized, and handle the menu of the icon.
+    fn tray_logic(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        {
+            if self.prefs.minimize_to_tray && self.tray.is_none() && crate::tray::has_hwnd() {
+                let (tx, rx) = crossbeam_channel::unbounded();
+                self.tray = crate::tray::Tray::new(ctx.clone(), tx, &tr("Show Comix"), &trm("_Quit")).map(|t| (t, rx));
+            } else if !self.prefs.minimize_to_tray && self.tray.is_some() {
+                self.tray = None;
+            }
+            let msgs: Vec<crate::tray::TrayMsg> = self.tray.as_ref().map(|t| t.1.try_iter().collect()).unwrap_or_default();
+            for m in msgs {
+                match m {
+                    crate::tray::TrayMsg::Show => ctx.send_viewport_cmd(ViewportCommand::Focus),
+                    crate::tray::TrayMsg::Quit => self.quit_requested = true,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
     fn frame_logic(&mut self, ctx: &Context) {
         if !self.started {
             self.started = true;
@@ -2138,6 +2391,27 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.animation_tick(ctx);
+        // A single click turns the page once it cannot be a double click.
+        if let Some(t) = self.pending_click {
+            let wait = egui::Options::default().input_options.max_double_click_delay;
+            let gone = ctx.input(|i| i.time) - t;
+            if gone >= wait {
+                self.pending_click = None;
+                self.next_page();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait - gone));
+            }
+        }
+        // Files given to another Comix (only one window).
+        let reqs: Vec<crate::instance::Request> = self.instance_rx.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
+        for r in reqs {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if let Some((p, page)) = r {
+                if page == 1 { self.open_file(&p, 1) } else { self.open_file_at(&p, page) }
+            }
+        }
+        self.tray_logic(ctx);
         // Slideshow
         if self.slideshow_running {
             if !self.fh.file_loaded {
@@ -2184,6 +2458,13 @@ impl App {
         }
         self.fh.cleanup();
         crate::archive::cleanup();
+        if self.instance_rx.is_some() {
+            crate::instance::release();
+        }
+        #[cfg(windows)]
+        {
+            self.tray = None;
+        }
         self.prefs.save();
         self.bookmarks.save();
     }
@@ -2234,7 +2515,7 @@ impl App {
         let mut right = full.right();
         let (mut vs, mut hs) = (None, None);
         if !hidden && self.prefs.show_scrollbar {
-            let want_v = self.zoom_mode == ZOOM_MODE_WIDTH || self.zoom_mode == ZOOM_MODE_MANUAL || self.zoom_mode == ZOOM_MODE_SIZE;
+            let want_v = self.is_continuous || self.zoom_mode == ZOOM_MODE_WIDTH || self.zoom_mode == ZOOM_MODE_MANUAL || self.zoom_mode == ZOOM_MODE_SIZE;
             let want_h = self.zoom_mode == ZOOM_MODE_HEIGHT || self.zoom_mode == ZOOM_MODE_MANUAL || self.zoom_mode == ZOOM_MODE_SIZE;
             if want_h {
                 hs = Some(Rect::from_min_max(pos2(left, bottom - gtk::SCROLLBAR_W), pos2(right - if want_v { gtk::SCROLLBAR_W } else { 0.0 }, bottom)));
@@ -2302,8 +2583,21 @@ impl App {
 #[path = "uitest.rs"]
 mod uitest;
 
+#[path = "continuous.rs"]
+pub(crate) mod continuous;
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if !crate::tray::has_hwnd() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    crate::tray::set_hwnd(w.hwnd.get());
+                }
+            }
+        }
+        let _ = frame;
         self.ui_main(ui);
     }
 
@@ -2313,6 +2607,53 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.terminate();
+    }
+}
+
+/// Biggest side of a displayed page, in pixels (runaway zoom stops here).
+pub const MAX_PAGE_SIDE: u32 = 65536;
+pub const MAX_PAGE_PIXELS: u64 = 256 << 20;
+
+/// A displayed page, in one texture or, when it is bigger than the graphics
+/// card allows, in several tiles (MComix #152: huge images at 100 %).
+pub struct PageTex {
+    tiles: Vec<(TextureHandle, Rect)>,
+}
+
+impl PageTex {
+    pub fn new(ctx: &Context, name: &str, img: &RgbaImage, tile: u32) -> PageTex {
+        let (w, h) = img.dimensions();
+        if w <= tile && h <= tile {
+            let r = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+            return PageTex { tiles: vec![(upload(ctx, name, img), r)] };
+        }
+        let mut tiles = Vec::new();
+        for y in (0..h).step_by(tile as usize) {
+            for x in (0..w).step_by(tile as usize) {
+                let (tw, th) = (tile.min(w - x), tile.min(h - y));
+                let part = image::imageops::crop_imm(img, x, y, tw, th).to_image();
+                let r = Rect::from_min_size(pos2(x as f32, y as f32), vec2(tw as f32, th as f32));
+                tiles.push((upload(ctx, &format!("{name}-{x}-{y}"), &part), r));
+            }
+        }
+        PageTex { tiles }
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Draw with the top left corner at <origin> (points); tile rects are
+    /// in physical pixels.
+    pub fn paint(&self, p: &egui::Painter, origin: Pos2, ppp: f32) {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let clip = p.clip_rect();
+        for (t, r) in &self.tiles {
+            let rr = Rect::from_min_size(origin + r.min.to_vec2() / ppp, r.size() / ppp);
+            if rr.intersects(clip) {
+                p.image(t.id(), rr, uv, Color32::WHITE);
+            }
+        }
     }
 }
 

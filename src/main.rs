@@ -25,10 +25,17 @@ mod librarywin;
 mod menu;
 mod openwith;
 mod prefs;
+mod secrets;
+mod comicinfo;
+mod instance;
+#[cfg(windows)]
+mod tray;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_new;
+#[cfg(test)]
+mod tests_52;
 mod thumbnail;
 
 use std::path::PathBuf;
@@ -131,6 +138,10 @@ fn main() -> eframe::Result {
         let mut v: Vec<PathBuf> = std::fs::read_dir(&d).map(|r| r.flatten().map(|e| e.path()).filter(|p| filehandler::is_image_file(p)).collect()).unwrap_or_default();
         v.sort_by(|a, b| archive::alphanumeric_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         path = v.into_iter().next().or(Some(d));
+    }
+    // Only one window: hand the file to the Comix already open.
+    if prefs.single_instance && instance::send_to_running(path.as_deref(), page) {
+        return Ok(());
     }
     if path.is_none() && (prefs.auto_load_last_file || saved) && !prefs.path_to_last_file.is_empty() {
         path = Some(PathBuf::from(&prefs.path_to_last_file));

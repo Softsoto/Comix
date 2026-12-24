@@ -91,6 +91,145 @@ pub const ARCHIVE_EXTS: &[&str] = &[
 ];
 
 // --------------------------------------------------------------------------
+// Archives split in several files (MComix bug #71)
+// --------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum VolStyle {
+    /// name.partN.rar, with N written with this many digits, and the
+    /// extension as written (".rar", ".CBR"...).
+    Part(usize, String),
+    /// name.rar, name.r00, name.r01...
+    OldRar,
+    /// name.7z.001, name.cbz.002... (cut into pieces by 7-Zip and others)
+    Numbered,
+}
+
+/// (stem, volume number from 1, naming style) of a file whose name looks
+/// like a volume of a split archive.
+fn volume_info(path: &Path) -> Option<(String, u32, VolStyle)> {
+    let name = path.file_name()?.to_str()?;
+    let low = name.to_ascii_lowercase();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for ext in [".rar", ".cbr"] {
+        if let Some(stem) = low.strip_suffix(ext) {
+            if let Some(i) = stem.rfind(".part") {
+                let d = &stem[i + 5..];
+                if digits(d) && d.len() <= 4 {
+                    return Some((name[..i].to_string(), d.parse().ok()?, VolStyle::Part(d.len(), name[name.len() - 4..].to_string())));
+                }
+            }
+        }
+    }
+    let (stem, ext) = low.rsplit_once('.')?;
+    let stem = &name[..stem.len()];
+    if ext.len() == 3 && ext.starts_with('r') && digits(&ext[1..]) {
+        return Some((stem.to_string(), ext[1..].parse::<u32>().ok()? + 2, VolStyle::OldRar));
+    }
+    if ext.len() == 3 && digits(ext) {
+        let n: u32 = ext.parse().ok()?;
+        return (n >= 1).then(|| (stem.to_string(), n, VolStyle::Numbered));
+    }
+    None
+}
+
+fn volume_path(path: &Path, stem: &str, n: u32, style: &VolStyle) -> PathBuf {
+    let name = match style {
+        VolStyle::Part(w, ext) => format!("{stem}.part{n:0w$}{ext}"),
+        VolStyle::OldRar if n == 1 => {
+            if path.with_file_name(format!("{stem}.cbr")).is_file() { format!("{stem}.cbr") } else { format!("{stem}.rar") }
+        }
+        VolStyle::OldRar => format!("{stem}.r{:02}", n - 2),
+        VolStyle::Numbered => format!("{stem}.{n:03}"),
+    };
+    path.with_file_name(name)
+}
+
+/// The first volume of a split archive (the file to open), or <path>.
+pub fn first_volume(path: &Path) -> PathBuf {
+    match volume_info(path) {
+        Some((stem, n, style)) if n > 1 => {
+            let first = volume_path(path, &stem, 1, &style);
+            if first.is_file() { first } else { path.to_path_buf() }
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// True for the second and later volumes of a split archive, which are
+/// skipped when going to the next archive and in the library.
+pub fn is_secondary_volume(path: &Path) -> bool {
+    matches!(volume_info(path), Some((stem, n, style)) if n > 1 && volume_path(path, &stem, 1, &style).is_file())
+}
+
+/// The pieces of a ".001" archive read as one file; any other file is read
+/// as it is (RAR tools join their own volumes).
+pub struct Volumes {
+    parts: Vec<(File, u64)>,
+    pos: u64,
+    len: u64,
+}
+
+impl Volumes {
+    pub fn open(path: &Path) -> std::io::Result<Volumes> {
+        let mut paths = vec![path.to_path_buf()];
+        if let Some((stem, 1, VolStyle::Numbered)) = volume_info(path) {
+            for n in 2..10000 {
+                let p = volume_path(path, &stem, n, &VolStyle::Numbered);
+                if !p.is_file() {
+                    break;
+                }
+                paths.push(p);
+            }
+        }
+        let mut parts = Vec::new();
+        for p in paths {
+            let f = File::open(&p)?;
+            let l = f.metadata()?.len();
+            parts.push((f, l));
+        }
+        let len = parts.iter().map(|p| p.1).sum();
+        Ok(Volumes { parts, pos: 0, len })
+    }
+
+    pub fn count(&self) -> usize {
+        self.parts.len()
+    }
+}
+
+impl Read for Volumes {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut start = 0u64;
+        for (f, l) in &mut self.parts {
+            if self.pos < start + *l {
+                f.seek(std::io::SeekFrom::Start(self.pos - start))?;
+                let max = ((start + *l - self.pos) as usize).min(buf.len());
+                let n = f.read(&mut buf[..max])?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            start += *l;
+        }
+        Ok(0)
+    }
+}
+
+impl Seek for Volumes {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let p = match to {
+            std::io::SeekFrom::Start(p) => p as i128,
+            std::io::SeekFrom::End(o) => self.len as i128 + o as i128,
+            std::io::SeekFrom::Current(o) => self.pos as i128 + o as i128,
+        };
+        if p < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+        }
+        self.pos = p as u64;
+        Ok(self.pos)
+    }
+}
+
+// --------------------------------------------------------------------------
 // Passwords
 // --------------------------------------------------------------------------
 
@@ -116,7 +255,14 @@ pub fn set_password(path: &Path, pw: &str) {
 }
 
 pub fn password(path: &Path) -> Option<String> {
-    PASSWORDS.lock().unwrap().get(&pw_key(path)).cloned()
+    let k = pw_key(path);
+    if let Some(p) = PASSWORDS.lock().unwrap().get(&k) {
+        return Some(p.clone());
+    }
+    // A password the user asked to remember (secrets.rs).
+    let p = crate::secrets::recall(path)?;
+    PASSWORDS.lock().unwrap().insert(k, p.clone());
+    Some(p)
 }
 
 pub fn is_password_error(e: &str) -> bool {
@@ -127,7 +273,7 @@ fn pw_error(path: &Path) -> String {
     if password(path).is_some() { PW_WRONG } else { PW_NEEDED }.to_string()
 }
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp"];
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp", "jxl"];
 
 /// The original used `\.(jpg|jpeg|png|gif|tif|tiff)\s*$` (case-insensitive).
 pub fn is_image_name(name: &str) -> bool {
@@ -144,6 +290,10 @@ pub fn has_ext<S: AsRef<str>>(name: &str, exts: &[S]) -> bool {
 
 /// Return the archive type of <path> or None for non-archives (by magic).
 pub fn archive_mime_type(path: &Path) -> Option<ArchiveType> {
+    // The later volumes of a split archive are read through the first one.
+    if is_secondary_volume(path) {
+        return None;
+    }
     let mut f = File::open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
@@ -190,7 +340,7 @@ pub fn archive_mime_type(path: &Path) -> Option<ArchiveType> {
         return Some(ArchiveType::Pdf);
     }
     // Self-extracting / prefixed zip: zip crate can find the central dir.
-    if zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).is_ok() {
+    if zip::ZipArchive::new(BufReader::new(Volumes::open(path).ok()?)).is_ok() {
         return Some(ArchiveType::Zip);
     }
     None
@@ -222,7 +372,7 @@ fn is_compressed_tar(path: &Path, bz: bool) -> bool {
 }
 
 fn open_tar(path: &Path, t: ArchiveType) -> std::io::Result<tar::Archive<Box<dyn Read + Send>>> {
-    let mut f = BufReader::new(File::open(path)?);
+    let mut f = BufReader::new(Volumes::open(path)?);
     let r: Box<dyn Read + Send> = match t {
         ArchiveType::Gzip => Box::new(flate2::read::GzDecoder::new(f)),
         ArchiveType::Bzip2 => Box::new(bzip2::read::BzDecoder::new(f)),
@@ -326,7 +476,7 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
     let (mut started, mut encrypted) = (false, false);
     let mut partial: Option<RarDir> = None;
     for mut cmd in rar_commands(&path, pw.as_deref()) {
-        let dir = std::env::temp_dir().join(format!("comix-rar-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = crate::prefs::temp_dir().join(format!("comix-rar-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut d = RarDir { key: key.clone(), dir: dir.clone(), files: HashMap::new() };
         #[cfg(windows)]
@@ -397,7 +547,7 @@ fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) {
 pub fn list_files(path: &Path, t: ArchiveType) -> Result<Vec<String>, String> {
     match t {
         ArchiveType::Zip => {
-            let z = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(|e| e.to_string())?))
+            let z = zip::ZipArchive::new(BufReader::new(Volumes::open(path).map_err(|e| e.to_string())?))
                 .map_err(|e| e.to_string())?;
             Ok(z.file_names()
                 .filter_map(|n| n.ok())
@@ -452,9 +602,10 @@ pub fn list_files(path: &Path, t: ArchiveType) -> Result<Vec<String>, String> {
     }
 }
 
-fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<File>, String> {
+fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<Volumes>, String> {
     let pw = password(path).map(|p| sevenz_rust2::Password::from(p.as_str())).unwrap_or_else(sevenz_rust2::Password::empty);
-    sevenz_rust2::ArchiveReader::open(path, pw).map_err(|e| match e {
+    let v = Volumes::open(path).map_err(|e| e.to_string())?;
+    sevenz_rust2::ArchiveReader::new(v, pw).map_err(|e| match e {
         sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => pw_error(path),
         e => e.to_string(),
     })
@@ -465,7 +616,7 @@ fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<File>, String> {
 pub fn check_password(path: &Path, t: ArchiveType, first: &str) -> Result<(), String> {
     match t {
         ArchiveType::Zip => {
-            let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
+            let mut z = zip::ZipArchive::new(BufReader::new(Volumes::open(path).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
             let r = match password(path) {
                 Some(pw) => z.by_name_decrypt(first, pw.as_bytes()).map(drop),
                 None => z.by_name(first).map(drop),
@@ -729,7 +880,7 @@ fn extract_thread(path: &Path, t: ArchiveType, files: &[String], s: &Extracted) 
     let wanted: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
     match t {
         ArchiveType::Zip => {
-            let Ok(f) = File::open(path) else { return };
+            let Ok(f) = Volumes::open(path) else { return };
             let Ok(mut z) = zip::ZipArchive::new(BufReader::new(f)) else { return };
             let pw = password(path);
             extract_ordered(files, s, |name| read_zip_entry(&mut z, name, pw.as_deref()));
@@ -821,7 +972,7 @@ fn read_zip_entry<R: Read + Seek>(z: &mut zip::ZipArchive<R>, name: &str, pw: Op
 /// Read a single file from an archive synchronously.
 pub fn read_single(path: &Path, t: ArchiveType, name: &str) -> Option<Vec<u8>> {
     if t == ArchiveType::Zip {
-        let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).ok()?;
+        let mut z = zip::ZipArchive::new(BufReader::new(Volumes::open(path).ok()?)).ok()?;
         return read_zip_entry(&mut z, name, password(path).as_deref());
     }
     if t == ArchiveType::SevenZip {

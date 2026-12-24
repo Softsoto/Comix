@@ -844,3 +844,201 @@ fn web_shots() {
     d.settle();
     d.shot(&lib, "w-biblioteca");
 }
+/// A book of tall pages (a webtoon) with a ComicInfo.xml.
+fn make_webtoon(p: &Path, first: u32, pages: u32, info: bool) {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    for i in 1..=pages {
+        z.start_file(format!("{i:03}.jpg"), o).unwrap();
+        z.write_all(&comic_page(first + i, 600, 1800)).unwrap();
+    }
+    if info {
+        z.start_file("ComicInfo.xml", o).unwrap();
+        z.write_all("<?xml version=\"1.0\"?><ComicInfo><Series>Nemo en la nube</Series><Number>1</Number><Title>El primer sueño</Title><Writer>Sebastian Sotomontes</Writer><Year>2026</Year><Month>12</Month><Summary>Una tira larga para probar la lectura continua: las páginas van una debajo de otra, sin cortes.</Summary></ComicInfo>".as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+#[test]
+fn ui_52_features() {
+    use std::io::Write;
+    let dir = sandbox();
+    let t = crate::i18n::tr;
+    let tm = crate::i18n::trm;
+    let a = dir.path().join("Webtoon").join("Tomo A.cbz");
+    std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+    make_webtoon(&a, 0, 5, true);
+    make_webtoon(&dir.path().join("Webtoon").join("Tomo B.cbz"), 10, 2, false);
+    let size = vec2(900.0, 760.0);
+    let mut d = Driver::new(es(), Some(a.clone()), size, 1.0);
+    assert!(d.app.fh.file_loaded);
+    let mid = pos2(500.0, 400.0);
+
+    // Continuous mode: the pages one below the other.
+    d.click(MAIN, &tm("_View"));
+    assert!(d.has(MAIN, &tm("_Continuous mode (webtoon)")));
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.key(MAIN, Key::V, Modifiers::NONE);
+    assert!(d.app.is_continuous, "V switches continuous mode on");
+    d.settle();
+    assert_eq!(d.app.cont_built_height(0), Some(1800.0), "a narrow page keeps its size");
+    assert!(d.has(MAIN, "600x1800 (100.0%)"), "the statusbar shows the size of the page");
+    // 6 x 3 steps of a fifth of the view (135 px): into the second page.
+    for _ in 0..6 {
+        d.wheel(mid, -3.0);
+    }
+    d.settle();
+    assert_eq!(d.page(), 2, "scrolling went down to the second page");
+    assert!(d.app.cont.off > 0.0);
+    d.shot(MAIN, "70-continuo");
+    // Arrows and Home/End.
+    let before = (d.page(), d.app.cont.off);
+    d.key(MAIN, Key::ArrowDown, Modifiers::NONE);
+    let after = (d.page(), d.app.cont.off);
+    assert!(after.0 > before.0 || after.1 > before.1, "arrow down: {before:?} -> {after:?}");
+    d.act(Act::LastPage);
+    assert_eq!(d.page(), 5);
+    // At the end, Space goes on with the next book.
+    for _ in 0..12 {
+        if d.app.fh.get_pretty_current_filename().contains("Tomo B") {
+            break;
+        }
+        d.key(MAIN, Key::Space, Modifiers::NONE);
+        d.settle();
+    }
+    assert!(d.app.fh.get_pretty_current_filename().contains("Tomo B"), "Space past the end opens the next book");
+    assert_eq!(d.page(), 1);
+    d.app.open_file_at(&a, 1);
+    d.settle();
+    // Bigger window: the view is kept, the page stays the same.
+    d.act(Act::Continuous);
+    assert!(!d.app.is_continuous);
+
+    // Go to page, with its preview.
+    d.act(Act::GoToPage);
+    let gt = t("Go to page");
+    assert!(d.has(&gt, &super::fmt1("of %d", &5)));
+    d.app.dialogs.set_goto_page(4.0);
+    d.settle();
+    d.shot(&gt, "71-ir-a-pagina");
+    d.click(&gt, &t("Go"));
+    d.settle();
+    assert_eq!(d.page(), 4);
+    assert!(!d.open(&gt));
+
+    // Random page: another page every time.
+    for _ in 0..5 {
+        let p = d.page();
+        d.act(Act::RandomPage);
+        assert_ne!(d.page(), p);
+    }
+
+    // Mouse buttons back/forward.
+    d.act(Act::FirstPage);
+    d.click_at(MAIN, mid, PointerButton::Extra2);
+    assert_eq!(d.page(), 2, "forward button");
+    d.click_at(MAIN, mid, PointerButton::Extra1);
+    assert_eq!(d.page(), 1, "back button");
+
+    // Double click: fullscreen, without turning the page.
+    d.send(MAIN, Event::PointerMoved(mid));
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            d.send(MAIN, Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    d.settle();
+    assert!(d.app.is_fullscreen, "double click enters fullscreen");
+    assert_eq!(d.page(), 1, "and does not turn the page");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    assert!(!d.app.is_fullscreen);
+    // A single click still turns the page (a moment later).
+    d.click_at(MAIN, mid, PointerButton::Primary);
+    d.settle();
+    assert_eq!(d.page(), 2, "single click");
+
+    // Touch: a swipe to the left shows the next page.
+    let touch = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
+    d.send(MAIN, touch(egui::TouchPhase::Start, pos2(700.0, 400.0)));
+    d.send(MAIN, touch(egui::TouchPhase::Move, pos2(450.0, 405.0)));
+    d.send(MAIN, touch(egui::TouchPhase::End, pos2(200.0, 410.0)));
+    d.settle();
+    assert_eq!(d.page(), 3, "swipe left");
+    d.send(MAIN, touch(egui::TouchPhase::Start, pos2(200.0, 400.0)));
+    d.send(MAIN, touch(egui::TouchPhase::End, pos2(700.0, 400.0)));
+    d.settle();
+    assert_eq!(d.page(), 2, "swipe right");
+
+    // Bookmark with a note.
+    d.act(Act::AddBookmark);
+    d.act(Act::EditBookmarks);
+    let eb = t("Edit bookmarks");
+    d.click(&eb, "Tomo A.cbz");
+    let note = d.find(&eb, &format!("{}:", t("Note")));
+    d.click_at(&eb, note + vec2(120.0, 0.0), PointerButton::Primary);
+    d.send(&eb, Event::Text("Aquí vuela Nemo".into()));
+    d.shot(&eb, "72-marcadores-nota");
+    d.click(&eb, &tm("_Close"));
+    d.settle();
+    assert_eq!(d.app.bookmarks.bookmarks[0].note, "Aquí vuela Nemo");
+    d.click(MAIN, &tm("_Bookmarks"));
+    assert!(d.has(MAIN, "Aquí vuela Nemo"), "the note shows in the menu");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+
+    // Properties: the ComicInfo of the book.
+    d.act(Act::Properties);
+    let pr = t("Properties");
+    d.click(&pr, &t("Comic"));
+    assert!(d.has(&pr, "Nemo en la nube #1"));
+    assert!(d.has(&pr, &t("Writer")) && d.has(&pr, "2026-12"));
+    d.shot(&pr, "73-propiedades-comic");
+    d.close(&pr);
+
+    // Remember the password of an encrypted book.
+    let sec = dir.path().join("Secreto 52.cbz");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&sec).unwrap());
+        let o = zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "nube");
+        z.start_file("p1.jpg", o).unwrap();
+        z.write_all(&comic_page(3, 620, 900)).unwrap();
+        z.finish().unwrap();
+    }
+    d.app.open_file(&sec, 1);
+    d.settle();
+    assert!(d.has("Comix", &t("Remember the password")));
+    d.send("Comix", Event::Text("nube".into()));
+    d.click("Comix", &t("Remember the password"));
+    d.shot("Comix", "74-recordar-contrasena");
+    d.click("Comix", &t("OK"));
+    d.settle();
+    assert!(d.app.fh.file_loaded);
+    assert_eq!(crate::secrets::recall(&sec).as_deref(), Some("nube"), "kept for the next time");
+    crate::secrets::forget(&sec);
+
+    // A page bigger than a texture is shown at 100 % in tiles.
+    let big = dir.path().join("panorama.png");
+    let mut img = RgbaImage::from_pixel(9000, 300, Rgba([200, 200, 200, 255]));
+    for x in 0..9000 {
+        img.put_pixel(x, 150, Rgba([(x % 256) as u8, 0, 0, 255]));
+    }
+    img.save(&big).unwrap();
+    d.app.open_file(&big, 1);
+    d.act(Act::ZoomOriginal);
+    assert_eq!(d.app.left_size.x, 9000.0, "not reduced to the texture limit");
+    assert!(d.app.left_tex.as_ref().unwrap().tile_count() >= 2);
+
+    // The new preferences.
+    let prefs = t("Preferences");
+    d.act(Act::Preferences);
+    d.click(&prefs, &t("Behaviour"));
+    assert!(d.has(&prefs, &t("Quit Comix with the Escape key.")), "the whole tab fits");
+    d.shot(&prefs, "75-prefs-comportamiento-52");
+    d.click(&prefs, &t("Display"));
+    assert!(d.has(&prefs, &t("Use continuous mode by default.")));
+    d.shot(&prefs, "76-prefs-visor-52");
+    d.click(&prefs, &t("Advanced"));
+    assert!(d.has(&prefs, &t("Open files in the Comix window already open.")) && d.has(&prefs, &t("Use the colour profiles of the images.")));
+    d.shot(&prefs, "77-prefs-avanzado");
+    d.close(&prefs);
+}

@@ -32,6 +32,8 @@ impl Entry {
 pub struct Source {
     pub entries: Vec<Entry>,
     pub comments: Vec<Entry>,
+    /// ComicInfo.xml of the archive, if it has one.
+    pub comicinfo: Option<Entry>,
     pub extracted: Option<Arc<Extracted>>,
 }
 
@@ -155,7 +157,7 @@ impl Default for FileHandler {
 
 impl FileHandler {
     pub fn new() -> Self {
-        let source = Arc::new(Source { entries: vec![], comments: vec![], extracted: None });
+        let source = Arc::new(Source { entries: vec![], comments: vec![], comicinfo: None, extracted: None });
         FileHandler {
             file_loaded: false,
             archive_type: None,
@@ -178,6 +180,9 @@ impl FileHandler {
     /// Open the file at <path>. If <start_page> is non-positive the last
     /// page is shown. Returns Err(message for the statusbar) on failure.
     pub fn open_file(&mut self, path: &Path, start_page: i64, is_double_page: bool, prefs: &Prefs) -> Result<(), String> {
+        // A later volume of a split archive opens the whole archive.
+        let first = archive::first_volume(path);
+        let path = first.as_path();
         let shown = path.display().to_string();
         if path.is_dir() {
             return Err(pyfmt(&tr("Could not open %s: Is a directory."), &[&shown], &[]));
@@ -198,6 +203,7 @@ impl FileHandler {
         let entries;
         let mut comments = Vec::new();
         let mut extracted = None;
+        let mut comicinfo = None;
         let current;
         if let Some(t) = atype {
             self.base_path = Some(path.to_path_buf());
@@ -255,6 +261,10 @@ impl FileHandler {
                 }
             }
             order.extend(cmts.iter().cloned());
+            if let Some(ci) = files.iter().find(|f| crate::comicinfo::is_comicinfo_name(f)) {
+                order.push(ci.clone());
+                comicinfo = Some(Entry::InArchive(ci.clone()));
+            }
             extracted = Some(archive::extract(path, t, order));
             entries = images.into_iter().map(Entry::InArchive).collect();
             comments = cmts.into_iter().map(Entry::InArchive).collect();
@@ -271,7 +281,7 @@ impl FileHandler {
             entries = files.into_iter().map(Entry::Disk).collect();
         }
 
-        self.source = Arc::new(Source { entries, comments, extracted });
+        self.source = Arc::new(Source { entries, comments, comicinfo, extracted });
         self.cache = PageCache::new(self.source.clone());
         self.current = current;
         self.generation += 1;
@@ -293,7 +303,7 @@ impl FileHandler {
         self.archive_type = None;
         self.base_path = None;
         self.current = 0;
-        self.source = Arc::new(Source { entries: vec![], comments: vec![], extracted: None });
+        self.source = Arc::new(Source { entries: vec![], comments: vec![], comicinfo: None, extracted: None });
         self.cache = PageCache::new(self.source.clone());
         self.generation += 1;
     }
@@ -332,6 +342,12 @@ impl FileHandler {
 
     pub fn get_comment_bytes(&self, num: usize) -> Option<Arc<Vec<u8>>> {
         self.source.bytes(self.source.comments.get(num - 1)?)
+    }
+
+    /// The ComicInfo.xml of the open archive, read and parsed.
+    pub fn comic_info(&self) -> Option<crate::comicinfo::ComicInfo> {
+        let e = self.source.comicinfo.as_ref()?;
+        crate::comicinfo::parse(&self.source.bytes(e)?)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -486,6 +502,14 @@ impl FileHandler {
         self.cache.retain_and_prefetch(&wanted);
     }
 
+    /// Keep these pages (0-based) decoded and start decoding the missing
+    /// ones (continuous mode).
+    pub fn keep_decoded(&self, wanted: &[usize]) {
+        if self.file_loaded {
+            self.cache.retain_and_prefetch(wanted);
+        }
+    }
+
     pub fn get_pretty_current_filename(&self) -> String {
         let Some(base) = &self.base_path else { return String::new() };
         let bn = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| base.display().to_string());
@@ -636,7 +660,7 @@ pub fn is_image_file(path: &Path) -> bool {
     use std::io::Read;
     if let Ok(mut f) = std::fs::File::open(path) {
         if let Ok(n) = f.read(&mut head) {
-            return image::guess_format(&head[..n]).is_ok();
+            return image::guess_format(&head[..n]).is_ok() || imageops::is_jxl(&head[..n]);
         }
     }
     false

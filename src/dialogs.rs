@@ -88,12 +88,14 @@ pub struct Msg<A> {
     pub entry: Option<String>,
     /// Hide what is typed in the entry (passwords).
     pub secret: bool,
+    /// A check box below the entry ("Remember the password").
+    pub check: Option<(String, bool)>,
     pub action: A,
 }
 
 impl<A> Msg<A> {
     pub fn new(icon: &'static str, primary: String, secondary: String, buttons: Buttons, action: A) -> Self {
-        Msg { icon, primary, secondary, buttons, entry: None, secret: false, action }
+        Msg { icon, primary, secondary, buttons, entry: None, secret: false, check: None, action }
     }
 }
 
@@ -103,7 +105,7 @@ pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<b
     let w = 440.0;
     let h2 = ctx.fonts_mut(|f| f.layout(m.secondary.clone(), gtk::font(), FG, w - 80.0).size().y);
     let h1 = ctx.fonts_mut(|f| f.layout(m.primary.clone(), gtk::font_sized(15.0, true), FG, w - 80.0).size().y);
-    let size = vec2(w, h1 + h2 + if m.entry.is_some() { 35.0 } else { 0.0 } + 90.0);
+    let size = vec2(w, h1 + h2 + if m.entry.is_some() { 35.0 } else { 0.0 } + if m.check.is_some() { 28.0 } else { 0.0 } + 90.0);
     let closed = window(ctx, "message", "Comix", size, false, |ui| {
         let mut enter = false;
         with_actions(
@@ -128,6 +130,10 @@ pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<b
                                 ui.ctx().data_mut(|d| d.insert_temp(init, true));
                             }
                             enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        }
+                        if let Some((label, on)) = &mut m.check {
+                            ui.add_space(4.0);
+                            let _ = gtk::check(ui, on, label, true);
                         }
                     });
                 });
@@ -184,6 +190,8 @@ struct PropPage {
     name: String,
     main: Vec<String>,
     secondary: Vec<(String, String)>,
+    /// Longer text shown wrapped below the rows (the summary of the comic).
+    wrap: String,
 }
 
 struct EditImg {
@@ -242,11 +250,29 @@ pub struct Dialogs {
     capture: Option<usize>,
     key_sel: Option<usize>,
     key_note: String,
+    /// "Go to page": the page in the spin box and its thumbnail.
+    goto: Option<(f64, Option<(usize, TextureHandle)>)>,
 }
 
 impl Dialogs {
     pub fn is_modal_open(&self) -> bool {
-        self.msg.is_some() || self.edit.is_some() || self.bm.is_some()
+        self.msg.is_some() || self.edit.is_some() || self.bm.is_some() || self.goto.is_some()
+    }
+
+    pub fn open_goto(&mut self, page: usize) {
+        self.goto = Some((page as f64, None));
+    }
+
+    pub fn goto_open(&self) -> bool {
+        self.goto.is_some()
+    }
+
+    /// The page in the "Go to page" box (tests type it there).
+    #[cfg(test)]
+    pub fn set_goto_page(&mut self, p: f64) {
+        if let Some(g) = &mut self.goto {
+            g.0 = p;
+        }
     }
 
     pub fn open_prefs_tab(&mut self, tab: usize) {
@@ -294,6 +320,7 @@ impl Dialogs {
                     buttons: Buttons::YesNo,
                     entry: None,
                     secret: false,
+                    check: None,
                     action: MainMsg::ClearBookmarks,
                 })
             }
@@ -353,6 +380,28 @@ fn build_properties(fh: &FileHandler) -> Vec<PropPage> {
                 format_mib(std::fs::metadata(b).map(|m| m.len()).unwrap_or(0)),
             ],
             secondary: file_times(b),
+            wrap: String::new(),
+        });
+    }
+    if let Some(ci) = fh.comic_info() {
+        let mut main = Vec::new();
+        if !ci.date.is_empty() {
+            main.push(ci.date.clone());
+        }
+        if let Some(n) = ci.page_count {
+            main.push(fmt1("%d pages", &n));
+        }
+        if ci.right_to_left {
+            main.push(tr("Read from right to left (manga)"));
+        }
+        pages.push(PropPage {
+            tab: tr("Comic"),
+            thumb: None,
+            thumb_img: thumb(1),
+            name: ci.heading().unwrap_or_else(|| fh.get_pretty_current_filename()),
+            main,
+            secondary: ci.fields.iter().map(|(k, v)| (tr(k), v.clone())).collect(),
+            wrap: ci.summary.clone(),
         });
     }
     let cur = fh.get_current_page();
@@ -371,6 +420,7 @@ fn build_properties(fh: &FileHandler) -> Vec<PropPage> {
         name: fh.get_page_name(cur).rsplit('/').next().unwrap_or_default().to_string(),
         main: vec![format!("{}x{} px", d.img.width(), d.img.height()), d.format_name.clone(), format!("{:.1} KiB", size as f64 / 1024.0)],
         secondary,
+        wrap: String::new(),
     });
     pages
 }
@@ -383,6 +433,7 @@ impl App {
         self.dlg_enhance(ctx);
         self.dlg_edit(ctx);
         self.dlg_bookmarks(ctx);
+        self.dlg_goto(ctx);
         self.dlg_about(ctx);
         self.dlg_maintenance(ctx);
         if let Some(mut m) = self.dialogs.msg.take() {
@@ -393,7 +444,13 @@ impl App {
                         self.bookmarks.save();
                     }
                     MainMsg::Password(path, page) => {
-                        archive::set_password(&path, m.entry.as_deref().unwrap_or_default());
+                        let pw = m.entry.as_deref().unwrap_or_default();
+                        archive::set_password(&path, pw);
+                        if m.check.as_ref().is_some_and(|c| c.1) {
+                            crate::secrets::remember(&path, pw);
+                        } else {
+                            crate::secrets::forget(&path);
+                        }
                         self.open_file_at(&path, page);
                     }
                     MainMsg::DeleteFile(path) => self.delete_file(&path),
@@ -410,7 +467,7 @@ impl App {
         if !self.dialogs.prefs_open {
             return;
         }
-        let tabs = [tr("Appearance"), tr("Behaviour"), tr("Display"), tr("Shortcuts"), tr("Open with")];
+        let tabs = [tr("Appearance"), tr("Behaviour"), tr("Display"), tr("Shortcuts"), tr("Open with"), tr("Advanced")];
         let mut tab = self.dialogs.prefs_tab;
         let icons = self.icons.clone();
         let mut close = false;
@@ -428,7 +485,8 @@ impl App {
                             1 => self.prefs_behaviour(&mut ui),
                             2 => self.prefs_display(&mut ui),
                             PREFS_TAB_SHORTCUTS => self.prefs_shortcuts(&mut ui),
-                            _ => self.prefs_openwith(&mut ui),
+                            PREFS_TAB_OPENWITH => self.prefs_openwith(&mut ui),
+                            _ => self.prefs_advanced(&mut ui),
                         }
                     })
                 },
@@ -667,6 +725,7 @@ impl App {
         gtk::section(ui, &tr("Scroll"), |ui| {
             check_tip(ui, &mut p.smart_space_scroll, "Use smart space key scrolling.", "Use smart scrolling with the space key. Normally the space key scrolls only right down (or up when shift is pressed), but with this preference set it also scrolls sideways and so tries to follow the natural reading order of the comic book.");
             check_tip(ui, &mut p.flip_with_wheel, "Flip pages when scrolling off the edges of the page.", "Flip pages when scrolling \"off the page\" with the scroll wheel or with the arrow keys. It takes three consecutive \"steps\" with the scroll wheel or the arrow keys for the pages to be flipped.");
+            check_tip(ui, &mut p.double_click_fullscreen, "Double click to enter or leave fullscreen.", "A double click on the page switches fullscreen on or off. A single click then turns the page a moment later, once it cannot be a double click.");
         });
         gtk::section(ui, &tr("Double page mode"), |ui| {
             check_tip(ui, &mut p.double_step_in_double_page_mode, "Flip two pages in double page mode.", "Flip two pages, instead of one, each time we flip pages in double page mode.");
@@ -686,7 +745,7 @@ impl App {
             check_tip(ui, &mut p.auto_load_last_file, "Automatically open the last viewed file on startup.", "Automatically open, on startup, the file that was open when Comix was last closed.");
             check_tip(ui, &mut p.store_recent_file_info, "Store information about recently opened files.", "Add information about all files opened from within Comix to the shared recent files list.");
             check_tip(ui, &mut p.create_thumbnails, "Store thumbnails for opened files.", "Store thumbnails for opened files according to the freedesktop.org specification. These thumbnails are shared by many other applications, such as most file managers.");
-        });
+        });        let p = &mut self.prefs;
         gtk::section(ui, &tr("Sorting"), |ui| {
             let items = [tr("Name"), tr("Size"), tr("Date modified")];
             let mut s = p.sort_by as usize;
@@ -697,11 +756,50 @@ impl App {
         gtk::section(ui, &tr("Keyboard"), |ui| {
             check_tip(ui, &mut p.escape_quits, "Quit Comix with the Escape key.", "Close Comix with Escape when it is not in fullscreen.");
         });
+        if redraw {
+            self.draw_image(false, false);
+        }
+    }
+
+    /// "Advanced" tab (5.2): window, temporary files, passwords, colour
+    /// and cache.
+    fn prefs_advanced(&mut self, ui: &mut Ui) {
+        let mut instance = false;
+        let p = &mut self.prefs;
+        gtk::section(ui, &tr("Window"), |ui| {
+            instance = check_tip(ui, &mut p.single_instance, "Open files in the Comix window already open.", "Opening a file while Comix is running shows it in that window instead of starting another Comix.");
+            #[cfg(windows)]
+            check_tip(ui, &mut p.minimize_to_tray, "Minimize to the notification area.", "When Comix is minimized, its window is hidden and an icon stays in the notification area; a click on the icon shows it again.");
+        });
+        gtk::section(ui, &tr("Files"), |ui| {
+            let mut buf = p.temp_dir.clone();
+            gtk::split_row(ui, 240.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Folder for temporary files"))); }, |ui| {
+                let r = gtk::entry(ui, "tempdir", &mut buf, 240.0);
+                r.on_hover_text(tr("Where pages of RAR archives and pages given to other programs are written for a while. Empty: the folder of the system."));
+            });
+            if buf != p.temp_dir {
+                p.temp_dir = buf;
+                crate::prefs::set_temp_dir(&p.temp_dir);
+            }
+            let saved = crate::secrets::count();
+            if gtk::button(ui, None, &fmt1("Forget the saved passwords (%d)", &saved), saved > 0).clicked() {
+                crate::secrets::forget_all();
+            }
+        });
         gtk::section(ui, &tr("Cache"), |ui| {
             check_tip(ui, &mut p.cache, "Use a cache to speed up browsing.", "Cache the images that are next to the currently viewed image in order to speed up browsing. Since the speed improvements are quite big, it is recommended that you have this preference set, unless you are running short on free RAM.");
         });
-        if redraw {
-            self.draw_image(false, false);
+        let mut reread = false;
+        gtk::section(ui, &tr("Colour"), |ui| {
+            reread = check_tip(ui, &mut p.color_management, "Use the colour profiles of the images.", "Convert pages that carry a colour profile (ICC), and CMYK scans made for printing, to the colours of the screen.");
+        });
+        if reread {
+            imageops::set_color_management(self.prefs.color_management);
+            self.reload_pages();
+        }
+        if instance {
+            let ctx = ui.ctx().clone();
+            self.update_single_instance(&ctx);
         }
     }
 
@@ -711,6 +809,11 @@ impl App {
             gtk::check(ui, &mut self.prefs.default_double_page, &tr("Use double page mode by default."), true);
             gtk::check(ui, &mut self.prefs.default_fullscreen, &tr("Use fullscreen by default."), true);
             gtk::check(ui, &mut self.prefs.default_manga_mode, &tr("Use manga mode by default."), true);
+            gtk::check(ui, &mut self.prefs.default_continuous, &tr("Use continuous mode by default."), true);
+            let mut v = self.prefs.continuous_gap as f64;
+            if spin_row(ui, "Space between pages in continuous mode (in pixels)", "", &mut v, 0.0, 200.0, 1.0, 0, 80.0) {
+                self.prefs.continuous_gap = v as u32;
+            }
             let items = [tr("Best fit mode"), tr("Fit width mode"), tr("Fit height mode"), tr("Manual zoom mode"), tr("Fit to size mode")];
             let mut s = self.prefs.default_zoom_mode as usize;
             gtk::split_row(ui, 200.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Default zoom mode"))); }, |ui| { let _ = gtk::combo(ui, "zoom", &mut s, &items, 200.0); });
@@ -775,7 +878,10 @@ impl App {
         let Some((mut tab, mut pages)) = self.dialogs.props.take() else { return };
         let tabs: Vec<String> = pages.iter().map(|p| p.tab.clone()).collect();
         let mut close = false;
-        close |= window(ctx, "props", &tr("Properties"), vec2(620.0, 390.0), false, |ui| {
+        // Tall enough for the longest page (ComicInfo can have many rows).
+        let rows = pages.iter().map(|p| p.secondary.len() + if p.wrap.is_empty() { 0 } else { 4 }).max().unwrap_or(0);
+        let h = (148.0 + 23.0 * rows as f32 + 110.0).max(390.0);
+        close |= window(ctx, "props", &tr("Properties"), vec2(620.0, h), false, |ui| {
             let mut c = false;
             with_actions(
                 ui,
@@ -809,6 +915,11 @@ impl App {
                             let v = gtk::ellipsize_middle(&cx, v, &gtk::font(), r.width() - lw - 10.0);
                             pa.text(pos2(r.left() + lw + 10.0, y), Align2::LEFT_TOP, v, gtk::font(), FG);
                             y += 23.0;
+                        }
+                        if !pg.wrap.is_empty() {
+                            let g = cx.fonts_mut(|f| f.layout(pg.wrap.clone(), gtk::font(), FG, r.width()));
+                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.left(), y + 4.0), r.max));
+                            clip.galley(pos2(r.left(), y + 4.0), g, FG);
                         }
                     })
                 },
@@ -986,6 +1097,7 @@ impl App {
                         buttons: Buttons::Close,
                         entry: None,
                         secret: false,
+                        check: None,
                         action: MainMsg::Info,
                     });
                 }
@@ -1066,7 +1178,9 @@ impl App {
         let Some((mut list, mut sel)) = self.dialogs.bm.take() else { return };
         let mut close = false;
         close |= window(ctx, "bookmarks", &tr("Edit bookmarks"), vec2(520.0, 450.0), true, |ui| {
-            let (mut c, mut del) = (false, ui.input(|i| i.key_pressed(Key::Delete)));
+            // Delete removes the bookmark, unless it is typed in the note.
+            let typing = ui.memory(|m| m.focused().is_some());
+            let (mut c, mut del) = (false, !typing && ui.input(|i| i.key_pressed(Key::Delete)));
             let mut mv = 0i32;
             let valid = sel.is_some();
             let can_up = sel.is_some_and(|s| s > 0);
@@ -1080,7 +1194,22 @@ impl App {
                     gtk::button_bg(ui.painter(), head, gtk::BtnState { sensitive: true, ..Default::default() }, 0.0);
                     ui.painter().text(head.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, tr("Name"), gtk::font(), FG);
                     ui.painter().text(pos2(head.right() - pw - 15.0, head.center().y), Align2::LEFT_CENTER, tr("Page"), gtk::font(), FG);
-                    let body = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max);
+                    let body = Rect::from_min_max(pos2(r.left(), head.bottom()), pos2(r.right(), r.bottom() - 34.0));
+                    // The note of the selected bookmark, below the list.
+                    let nr = Rect::from_min_max(pos2(r.left(), r.bottom() - 26.0), r.max);
+                    let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(nr).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let nl = format!("{}:", tr("Note"));
+                    let lw = gtk::text_width(&nui, &nl, gtk::font()) + 8.0;
+                    let _ = gtk::label(&mut nui, &nl);
+                    match sel.and_then(|s| list.get_mut(s)) {
+                        Some(b) => {
+                            let _ = gtk::entry(&mut nui, "bm-note", &mut b.note, nr.width() - lw - 4.0);
+                        }
+                        None => {
+                            nui.disable();
+                            let _ = gtk::entry(&mut nui, "bm-note-off", &mut String::new(), nr.width() - lw - 4.0);
+                        }
+                    }
                     let rh = 24.0;
                     scrolled(ui, Id::unique("bm-list"), body, gtk::BASE, list.len() as f32 * rh, 48.0, |ui, cr| {
                         for (i, b) in list.iter().enumerate() {
@@ -1131,6 +1260,68 @@ impl App {
             self.bookmarks.save();
         } else {
             self.dialogs.bm = Some((list, sel));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    /// "Go to page" (MComix #99): a page number with a preview of it.
+    fn dlg_goto(&mut self, ctx: &Context) {
+        let Some((mut page, mut thumb)) = self.dialogs.goto.take() else { return };
+        let n = self.fh.get_number_of_pages().max(1);
+        if !self.fh.file_loaded {
+            return;
+        }
+        let want = (page.round() as usize).clamp(1, n);
+        if thumb.as_ref().map(|t| t.0) != Some(want) {
+            let img = imageops::add_border(&imageops::make_thumbnail(&self.fh.get_page(want), 220, 300, 0), 1, [0, 0, 0, 255]);
+            thumb = Some((want, upload(ctx, "goto-thumb", &img)));
+        }
+        let (mut go, mut close) = (false, false);
+        close |= window(ctx, "goto", &tr("Go to page"), vec2(300.0, 430.0), false, |ui| {
+            let mut c = false;
+            with_actions(
+                ui,
+                |ui| {
+                    let r = ui.max_rect();
+                    if let Some((_, t)) = &thumb {
+                        let sz = t.resolution_vec2();
+                        let tr_ = Rect::from_min_size(pos2(r.center().x - sz.x / 2.0, r.top() + 4.0 + (302.0 - sz.y) / 2.0), sz);
+                        ui.painter().image(t.id(), tr_, UV, Color32::WHITE);
+                    }
+                    let row = Rect::from_min_size(pos2(r.left(), r.top() + 318.0), vec2(r.width(), 26.0));
+                    let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let _ = gtk::label(&mut rui, &format!("{}:", tr("Page")));
+                    if gtk::spin(&mut rui, "goto-page", &mut page, 1.0, n as f64, 1.0, 0, 80.0) {
+                        page = page.clamp(1.0, n as f64);
+                    }
+                    rui.add_space(22.0);
+                    let _ = gtk::label(&mut rui, &fmt1("of %d", &n));
+                    // The slider moves through the book quickly.
+                    let sr = Rect::from_min_size(pos2(r.left(), row.bottom() + 6.0), vec2(r.width(), 20.0));
+                    let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr));
+                    let mut v = page;
+                    if gtk::hscale(&mut sui, "goto-scale", &mut v, 1.0, n as f64, sr.width(), None, true).0 {
+                        page = v.round();
+                    }
+                },
+                |_| {},
+                |ui| {
+                    go = gtk::button(ui, self.icons.get("jump"), &tr("Go"), true).clicked();
+                    c = gtk::button(ui, self.icons.get("stop"), &tr("Cancel"), true).clicked();
+                },
+            );
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                go = true;
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                c = true;
+            }
+            close |= c;
+        });
+        if go {
+            self.set_page((page.round() as usize).clamp(1, n));
+        } else if !close {
+            self.dialogs.goto = Some((page, thumb));
         }
     }
 

@@ -11,12 +11,22 @@ pub struct Bookmark {
     pub numpages: usize,
     /// Archive type as integer (None for plain images).
     pub archive_type: Option<i64>,
+    /// The reader's own note (MComix #138).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 impl Bookmark {
-    /// Menu label: "name, (page / numpages)".
+    /// Menu label: "name, (page / numpages)", then the note if any.
     pub fn label(&self) -> String {
-        format!("{}, ({} / {})", self.name, self.page, self.numpages)
+        let l = format!("{}, ({} / {})", self.name, self.page, self.numpages);
+        let n = self.note.lines().next().unwrap_or("").trim();
+        if n.is_empty() {
+            l
+        } else {
+            let short: String = n.chars().take(40).collect();
+            format!("{l} — {short}{}", if n.chars().count() > 40 { "…" } else { "" })
+        }
     }
 }
 
@@ -34,8 +44,8 @@ impl BookmarksStore {
         let p = bookmarks_path();
         let bookmarks = match std::fs::read_to_string(&p) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| {
-                eprintln!("! bookmarks: Could not parse {}", p.display());
-                let _ = std::fs::remove_file(&p);
+                eprintln!("! bookmarks: Could not parse {}, kept as .bak", p.display());
+                crate::prefs::backup_corrupt(&p);
                 Vec::new()
             }),
             Err(_) => Vec::new(),

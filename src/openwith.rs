@@ -114,3 +114,35 @@ mod tests {
         assert!(build("   ", Some(img), None, None).is_none());
     }
 }
+
+/// Print the image at <path>: on Windows through the "print" verb of the
+/// shell (the print dialog of the program that handles images); elsewhere
+/// with lp (CUPS), falling back to lpr.
+pub fn print_file(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        let w = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let verb = w(std::ffi::OsStr::new("print"));
+        let file = w(path.as_os_str());
+        // SAFETY: null-terminated UTF-16 strings that live through the call.
+        let r = unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if r > 32 { Ok(()) } else { Err(format!("error {r}")) }
+    }
+    #[cfg(not(windows))]
+    {
+        for exe in ["lp", "lpr"] {
+            if let Ok(out) = Command::new(exe).arg(path).stdin(Stdio::null()).output() {
+                if out.status.success() {
+                    return Ok(());
+                }
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        }
+        Err("lp / lpr".into())
+    }
+}

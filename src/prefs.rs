@@ -111,6 +111,17 @@ pub struct Prefs {
     pub lib_sort_key: u8,
     pub lib_sort_descending: bool,
     pub scan_watched_on_library_open: bool,
+
+    // Added in 5.2 (requests sent to MComix).
+    pub double_click_fullscreen: bool,
+    pub default_continuous: bool,
+    /// Space between pages in continuous mode (pixels).
+    pub continuous_gap: u32,
+    pub color_management: bool,
+    /// Folder for temporary files; empty = the one of the system.
+    pub temp_dir: String,
+    pub single_instance: bool,
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Prefs {
@@ -187,6 +198,13 @@ impl Default for Prefs {
             lib_sort_key: LIB_SORT_PATH,
             lib_sort_descending: false,
             scan_watched_on_library_open: true,
+            double_click_fullscreen: true,
+            default_continuous: false,
+            continuous_gap: 0,
+            color_management: true,
+            temp_dir: String::new(),
+            single_instance: false,
+            minimize_to_tray: false,
         }
     }
 }
@@ -218,8 +236,36 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".comix"))
 }
 
+static TEMP_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Use <dir> for temporary files (empty = the folder of the system).
+pub fn set_temp_dir(dir: &str) {
+    let d = dir.trim();
+    *TEMP_DIR.write().unwrap() = (!d.is_empty()).then(|| PathBuf::from(d));
+}
+
+/// Folder for temporary files (MComix #114): the one chosen in the
+/// preferences if it exists, else the folder of the system.
+pub fn temp_dir() -> PathBuf {
+    match TEMP_DIR.read().unwrap().clone() {
+        Some(d) if d.is_dir() || std::fs::create_dir_all(&d).is_ok() => d,
+        _ => std::env::temp_dir(),
+    }
+}
+
 fn prefs_path() -> PathBuf {
     config_dir().join("preferences.json")
+}
+
+/// Keep a damaged file as <name>.bak (replacing an older copy) instead of
+/// deleting it, so nothing the user set up is lost for good.
+pub fn backup_corrupt(path: &std::path::Path) {
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(".bak");
+    let _ = std::fs::remove_file(&bak);
+    if std::fs::rename(path, &bak).is_err() {
+        let _ = std::fs::copy(path, &bak);
+    }
 }
 
 impl Prefs {
@@ -229,13 +275,31 @@ impl Prefs {
             Ok(s) => match serde_json::from_str::<Prefs>(&s) {
                 Ok(p) => p,
                 Err(_) => {
-                    eprintln!("! Corrupt preferences file \"{}\", deleting...", path.display());
-                    let _ = std::fs::remove_file(&path);
-                    Prefs::default()
+                    eprintln!("! Corrupt preferences file \"{}\", kept as .bak", path.display());
+                    let p = Prefs::salvage(&s);
+                    backup_corrupt(&path);
+                    p
                 }
             },
             Err(_) => Prefs::default(),
         }
+    }
+
+    /// Keep every setting of a damaged file that can still be read (a
+    /// wrong value loses only that setting, not the shortcuts and the rest).
+    pub fn salvage(text: &str) -> Prefs {
+        let Ok(serde_json::Value::Object(file)) = serde_json::from_str::<serde_json::Value>(text) else { return Prefs::default() };
+        let Ok(serde_json::Value::Object(mut obj)) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
+        for (k, v) in file {
+            let old = obj.insert(k.clone(), v);
+            if serde_json::from_value::<Prefs>(serde_json::Value::Object(obj.clone())).is_err() {
+                match old {
+                    Some(o) => obj.insert(k, o),
+                    None => obj.remove(&k),
+                };
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(obj)).unwrap_or_default()
     }
 
     pub fn save(&self) {
