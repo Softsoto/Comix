@@ -5,12 +5,92 @@ use fast_image_resize as fr;
 use image::{Rgba, RgbaImage};
 
 /// A decoded page with the metadata Comix needs.
+#[derive(Default)]
 pub struct Decoded {
+    /// The image (the first frame of an animation).
     pub img: RgbaImage,
     pub has_alpha: bool,
     /// Implied rotation from EXIF (0, 90, 180, 270).
     pub implied_rotation: u32,
     pub format_name: String,
+    /// Frames of an animated GIF/WebP/PNG with their delay in ms (empty
+    /// for still images).
+    pub frames: Vec<(RgbaImage, u32)>,
+}
+
+impl Decoded {
+    pub fn still(img: RgbaImage) -> Self {
+        Decoded { img, ..Default::default() }
+    }
+
+    /// Total length of one loop of the animation, in ms.
+    pub fn anim_len(&self) -> u64 {
+        self.frames.iter().map(|f| f.1 as u64).sum()
+    }
+
+    /// Index of the frame shown <ms> after the animation started.
+    pub fn frame_at(&self, ms: u64) -> usize {
+        let len = self.anim_len();
+        if self.frames.len() < 2 || len == 0 {
+            return 0;
+        }
+        let mut t = ms % len;
+        for (i, f) in self.frames.iter().enumerate() {
+            if t < f.1 as u64 {
+                return i;
+            }
+            t -= f.1 as u64;
+        }
+        0
+    }
+
+    /// Image of frame <i> (the still image when not animated).
+    pub fn frame(&self, i: usize) -> &RgbaImage {
+        self.frames.get(i).map(|f| &f.0).unwrap_or(&self.img)
+    }
+}
+
+/// Animations use at most this much memory (bytes); longer ones show only
+/// the frames that fit.
+const MAX_ANIM_BYTES: u64 = 512 << 20;
+
+fn anim_frames(bytes: &[u8], fmt: Option<image::ImageFormat>) -> Vec<(RgbaImage, u32)> {
+    use image::AnimationDecoder;
+    let cur = std::io::Cursor::new(bytes);
+    let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = match fmt {
+        Some(image::ImageFormat::Gif) => match image::codecs::gif::GifDecoder::new(cur) {
+            Ok(d) => Box::new(d.into_frames()),
+            Err(_) => return vec![],
+        },
+        Some(image::ImageFormat::WebP) => match image::codecs::webp::WebPDecoder::new(cur) {
+            Ok(d) if d.has_animation() => Box::new(d.into_frames()),
+            _ => return vec![],
+        },
+        Some(image::ImageFormat::Png) => match image::codecs::png::PngDecoder::new(cur) {
+            Ok(d) if d.is_apng().unwrap_or(false) => match d.apng() {
+                Ok(a) => Box::new(a.into_frames()),
+                Err(_) => return vec![],
+            },
+            _ => return vec![],
+        },
+        _ => return vec![],
+    };
+    let mut out = Vec::new();
+    let mut used = 0u64;
+    for f in frames {
+        let Ok(f) = f else { break };
+        let (n, d) = f.delay().numer_denom_ms();
+        // Browsers show delays under 20 ms as 100 ms; so does Comix.
+        let ms = if d == 0 { 100 } else { n / d };
+        let ms = if ms < 20 { 100 } else { ms };
+        let buf = f.into_buffer();
+        used += buf.len() as u64;
+        if used > MAX_ANIM_BYTES {
+            break;
+        }
+        out.push((buf, ms));
+    }
+    if out.len() < 2 { vec![] } else { out }
 }
 
 pub fn decode(bytes: &[u8]) -> Option<Decoded> {
@@ -18,11 +98,13 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
     let dynimg = image::load_from_memory(bytes).ok()?;
     let has_alpha = dynimg.color().has_alpha();
     let img = dynimg.to_rgba8();
+    let frames = anim_frames(bytes, fmt);
     Some(Decoded {
         img,
-        has_alpha,
+        has_alpha: has_alpha || !frames.is_empty(),
         implied_rotation: implied_rotation(bytes),
         format_name: fmt.map(format_name).unwrap_or_else(|| "?".into()),
+        frames,
     })
 }
 
@@ -90,7 +172,7 @@ pub fn fit_in_rectangle_size(src_w: u32, src_h: u32, width: i64, height: i64, sc
     (width as u32, height as u32)
 }
 
-/// Allocated rectangles for two images side by side (2 px gap). Returns the
+/// Allocated rectangles for two images side by side (<gap> px apart). Returns the
 /// (width, height) boxes each image should then be fitted into.
 /// Mirrors image.fit_2_in_rectangle().
 pub fn fit_2_boxes(
@@ -100,6 +182,7 @@ pub fn fit_2_boxes(
     height: i64,
     rotation1: u32,
     rotation2: u32,
+    gap: i64,
 ) -> ((i64, i64), (i64, i64)) {
     let (mut width, mut height) = (width, height);
     if width < 0 {
@@ -107,7 +190,7 @@ pub fn fit_2_boxes(
     } else if height < 0 {
         height = 10000;
     }
-    width -= 2;
+    width -= gap;
     width = width.max(2);
     height = height.max(1);
     let (mut w1, mut h1) = (s1.0 as i64, s1.1 as i64);
@@ -183,9 +266,9 @@ pub fn rotate(img: RgbaImage, rotation: u32) -> RgbaImage {
 
 /// Full display pipeline of fit_in_rectangle(): scale to the (unrotated)
 /// size, give transparent images a background, then rotate.
-pub fn scale_for_display(d: &Decoded, w: u32, h: u32, rotation: u32, checkered: bool) -> RgbaImage {
-    let mut out = resize(&d.img, w, h);
-    if d.has_alpha {
+pub fn scale_for_display(img: &RgbaImage, has_alpha: bool, w: u32, h: u32, rotation: u32, checkered: bool) -> RgbaImage {
+    let mut out = resize(img, w, h);
+    if has_alpha {
         composite_background(&mut out, checkered);
     }
     rotate(out, rotation)
@@ -237,11 +320,13 @@ pub struct Enhance {
     pub saturation: f32,
     pub sharpness: f32,
     pub autocontrast: bool,
+    /// Negative image (MComix "invert colour").
+    pub invert: bool,
 }
 
 impl Default for Enhance {
     fn default() -> Self {
-        Enhance { brightness: 1.0, contrast: 1.0, saturation: 1.0, sharpness: 1.0, autocontrast: false }
+        Enhance { brightness: 1.0, contrast: 1.0, saturation: 1.0, sharpness: 1.0, autocontrast: false, invert: false }
     }
 }
 
@@ -299,6 +384,13 @@ pub fn enhance(img: &mut RgbaImage, e: &Enhance, has_alpha: bool) {
         for (p, s) in img.pixels_mut().zip(smooth.pixels()) {
             for c in 0..3 {
                 p[c] = clamp8(s[c] as f32 + (p[c] as f32 - s[c] as f32) * f);
+            }
+        }
+    }
+    if e.invert {
+        for p in img.pixels_mut() {
+            for c in 0..3 {
+                p[c] = 255 - p[c];
             }
         }
     }
@@ -494,7 +586,7 @@ pub fn add_page_number(img: &mut RgbaImage, page: usize) {
 /// checkerboard like the original sidebar did.
 pub fn make_thumbnail(d: &Decoded, w: u32, h: u32, rotation: u32) -> RgbaImage {
     let (tw, th) = fit_in_rectangle_size(d.img.width(), d.img.height(), w as i64, h as i64, false, rotation);
-    scale_for_display(d, tw, th, rotation, true)
+    scale_for_display(&d.img, d.has_alpha, tw, th, rotation, true)
 }
 
 #[cfg(test)]
@@ -513,7 +605,7 @@ mod tests {
     }
     #[test]
     fn two_boxes() {
-        let (a, b) = fit_2_boxes((1000, 1500), (1000, 1500), 1002, 750, 0, 0);
+        let (a, b) = fit_2_boxes((1000, 1500), (1000, 1500), 1002, 750, 0, 0, 2);
         assert_eq!(a.1, 750);
         assert_eq!(b.1, 750);
         assert!(a.0 + b.0 <= 1000);

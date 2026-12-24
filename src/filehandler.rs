@@ -121,12 +121,7 @@ impl PageCache {
 }
 
 pub fn missing_image() -> Decoded {
-    imageops::decode(MISSING_PNG).unwrap_or_else(|| Decoded {
-        img: image::RgbaImage::from_pixel(32, 32, image::Rgba([128, 128, 128, 255])),
-        has_alpha: false,
-        implied_rotation: 0,
-        format_name: "?".into(),
-    })
+    imageops::decode(MISSING_PNG).unwrap_or_else(|| Decoded::still(image::RgbaImage::from_pixel(32, 32, image::Rgba([128, 128, 128, 255]))))
 }
 
 /// Result of a page flip.
@@ -215,13 +210,25 @@ impl FileHandler {
                 }
             };
             let mut images: Vec<String> = files.iter().filter(|f| archive::is_image_name(f)).cloned().collect();
-            archive::alphanumeric_sort(&mut images);
             let mut cmts: Vec<String> = files
                 .iter()
                 .filter(|f| archive::has_ext(f, &prefs.comment_extensions))
                 .cloned()
                 .collect();
-            archive::alphanumeric_sort(&mut cmts);
+            if prefs.archive_sort_literal {
+                images.sort();
+                cmts.sort();
+            } else {
+                archive::alphanumeric_sort(&mut images);
+                archive::alphanumeric_sort(&mut cmts);
+            }
+            if let Some(first) = images.first() {
+                if let Err(e) = archive::check_password(path, t, first) {
+                    self.archive_type = None;
+                    self.base_path = None;
+                    return Err(e);
+                }
+            }
             let n = images.len() as i64;
             let mut cur = if start_page <= 0 {
                 if is_double_page { n - 2 } else { n - 1 }
@@ -257,12 +264,7 @@ impl FileHandler {
             let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
                 .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_image_file(p)).collect())
                 .unwrap_or_default();
-            files.sort_by(|a, b| {
-                archive::alphanumeric_cmp(
-                    &a.file_name().unwrap_or_default().to_string_lossy(),
-                    &b.file_name().unwrap_or_default().to_string_lossy(),
-                )
-            });
+            sort_files(&mut files, prefs);
             let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
             let target = canon(path);
             current = files.iter().position(|f| canon(f) == target).unwrap_or(0);
@@ -349,11 +351,14 @@ impl FileHandler {
     /// (double page mode on, the preference set, and one of the two pages
     /// is wider than tall).
     pub fn get_virtual_double_page(&self, is_double_page: bool, prefs: &Prefs) -> bool {
-        if !is_double_page
-            || !prefs.no_double_page_for_wide_images
-            || !self.file_loaded
-            || self.get_current_page() == self.get_number_of_pages()
-        {
+        if !is_double_page || !self.file_loaded || self.get_current_page() == self.get_number_of_pages() {
+            return false;
+        }
+        // The cover (first page) can be shown alone, as in a printed book.
+        if prefs.show_first_page_alone && self.current == 0 {
+            return true;
+        }
+        if !prefs.no_double_page_for_wide_images {
             return false;
         }
         let p1 = self.cache.get(self.current);
@@ -380,8 +385,13 @@ impl FileHandler {
         let viewed = if displayed_double { 2 } else { 1 };
         if old + viewed > self.get_number_of_pages() {
             if prefs.auto_open_next_archive && self.archive_type.is_some() {
-                if let Some(p) = self.neighbour_archive(true) {
+                if let Some(p) = self.neighbour_archive(true, prefs) {
                     return Nav::OpenFile(p, 1);
+                }
+            }
+            if prefs.auto_open_next_directory {
+                if let n @ Nav::OpenFile(..) = self.next_directory(true, prefs) {
+                    return n;
                 }
             }
             return Nav::Same;
@@ -396,8 +406,13 @@ impl FileHandler {
         }
         if self.get_current_page() == 1 {
             if prefs.auto_open_next_archive && self.archive_type.is_some() {
-                if let Some(p) = self.neighbour_archive(false) {
+                if let Some(p) = self.neighbour_archive(false, prefs) {
                     return Nav::OpenFile(p, 0);
+                }
+            }
+            if prefs.auto_open_next_directory {
+                if let n @ Nav::OpenFile(..) = self.next_directory(false, prefs) {
+                    return n;
                 }
             }
             return Nav::Same;
@@ -510,24 +525,100 @@ impl FileHandler {
         self.source.entries.get(page.saturating_sub(1)).cloned()
     }
 
-    /// Archive containing the previous/next archive in the same directory,
-    /// sorted alphabetically.
-    fn neighbour_archive(&self, next: bool) -> Option<PathBuf> {
+    /// The previous/next archive in the same directory, in the file order
+    /// of the preferences.
+    fn neighbour_archive(&self, next: bool, prefs: &Prefs) -> Option<PathBuf> {
         let base = self.base_path.as_ref()?;
         let dir = base.parent()?;
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        files.sort_by(|a, b| {
-            archive::alphanumeric_cmp(
-                &a.file_name().unwrap_or_default().to_string_lossy(),
-                &b.file_name().unwrap_or_default().to_string_lossy(),
-            )
-        });
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect();
+        sort_files(&mut files, prefs);
         let idx = files.iter().position(|f| f.file_name() == base.file_name())?;
         if next {
             files[idx + 1..].iter().find(|f| archive::archive_mime_type(f).is_some()).cloned()
         } else {
             files[..idx].iter().rev().find(|f| archive::archive_mime_type(f).is_some()).cloned()
         }
+    }
+
+    /// Open the previous/next archive of the directory ("Go" menu).
+    pub fn next_archive(&self, next: bool, prefs: &Prefs) -> Nav {
+        if self.archive_type.is_none() {
+            return Nav::Same;
+        }
+        match self.neighbour_archive(next, prefs) {
+            Some(p) => Nav::OpenFile(p, 1),
+            None => Nav::Same,
+        }
+    }
+
+    /// Directory holding the current archive or image.
+    fn current_dir(&self) -> Option<PathBuf> {
+        let base = self.base_path.as_ref()?;
+        if self.archive_type.is_some() { base.parent().map(Path::to_path_buf) } else { Some(base.clone()) }
+    }
+
+    /// Open the first book or image of the next sibling directory, or the
+    /// last one of the previous directory (at its last page).
+    pub fn next_directory(&self, next: bool, prefs: &Prefs) -> Nav {
+        let Some(cur) = self.current_dir() else { return Nav::Same };
+        let Some(parent) = cur.parent() else { return Nav::Same };
+        let mut dirs: Vec<PathBuf> = match std::fs::read_dir(parent) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+            Err(_) => return Nav::Same,
+        };
+        dirs.sort_by(|a, b| archive::alphanumeric_cmp(&file_name(a), &file_name(b)));
+        if prefs.sort_descending {
+            dirs.reverse();
+        }
+        let Some(idx) = dirs.iter().position(|d| d.file_name() == cur.file_name()) else { return Nav::Same };
+        let candidates: Vec<&PathBuf> = if next { dirs[idx + 1..].iter().collect() } else { dirs[..idx].iter().rev().collect() };
+        for d in candidates {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(d)
+                .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| archive::archive_mime_type(p).is_some() || is_image_file(p)).collect())
+                .unwrap_or_default();
+            sort_files(&mut files, prefs);
+            let pick = if next { files.first() } else { files.last() };
+            if let Some(p) = pick {
+                return Nav::OpenFile(p.clone(), if next { 1 } else { 0 });
+            }
+        }
+        Nav::Same
+    }
+
+    /// Move <n> pages forwards (or backwards when negative), stopping at
+    /// the first and last page. Returns true if the page changed.
+    pub fn skip_pages(&mut self, n: i64) -> bool {
+        if !self.file_loaded {
+            return false;
+        }
+        let old = self.current;
+        let last = self.get_number_of_pages().saturating_sub(1) as i64;
+        self.current = (self.current as i64 + n).clamp(0, last) as usize;
+        old != self.current
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Sort files by name (natural order), size or modification date, as the
+/// preferences say.
+pub fn sort_files(v: &mut [PathBuf], prefs: &Prefs) {
+    match prefs.sort_by {
+        // Ties go in natural name order.
+        crate::prefs::SORT_SIZE => {
+            let size = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            v.sort_by(|a, b| size(a).cmp(&size(b)).then_with(|| archive::alphanumeric_cmp(&file_name(a), &file_name(b))))
+        }
+        crate::prefs::SORT_MODIFIED => {
+            let time = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            v.sort_by(|a, b| time(a).cmp(&time(b)).then_with(|| archive::alphanumeric_cmp(&file_name(a), &file_name(b))))
+        }
+        _ => v.sort_by(|a, b| archive::alphanumeric_cmp(&file_name(a), &file_name(b))),
+    }
+    if prefs.sort_descending {
+        v.reverse();
     }
 }
 

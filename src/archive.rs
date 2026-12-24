@@ -3,16 +3,17 @@
 //! Like the original Extractor, files are extracted in a background thread in
 //! a chosen priority order and other threads can wait for a specific file.
 //! The revival keeps the extracted data in memory instead of a temp dir and
-//! also reads 7z (.cb7). RAR archives are unpacked to a temporary directory by
-//! an external program, as in the original (see rar_dir).
+//! also reads 7z (.cb7), LHA, xz-compressed tar, PDF and AZW3/MOBI books.
+//! RAR archives are unpacked to a temporary directory by an external program,
+//! as in the original (see rar_dir). PDF pages are rendered with hayro.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::i18n::tr;
 
@@ -24,11 +25,16 @@ pub enum ArchiveType {
     Gzip,
     Bzip2,
     SevenZip,
+    Lha,
+    Xz,
+    Pdf,
+    Mobi,
 }
 
 impl ArchiveType {
     pub fn to_int(self) -> i64 {
-        // Same numbering as Comix 4 (ZIP, RAR, TAR, GZIP, BZIP2) + 7z.
+        // Same numbering as Comix 4 (ZIP, RAR, TAR, GZIP, BZIP2), then the
+        // formats added by the revival.
         match self {
             ArchiveType::Zip => 0,
             ArchiveType::Rar => 1,
@@ -36,6 +42,10 @@ impl ArchiveType {
             ArchiveType::Gzip => 3,
             ArchiveType::Bzip2 => 4,
             ArchiveType::SevenZip => 5,
+            ArchiveType::Lha => 6,
+            ArchiveType::Xz => 7,
+            ArchiveType::Pdf => 8,
+            ArchiveType::Mobi => 9,
         }
     }
     pub fn from_int(i: i64) -> Option<Self> {
@@ -46,8 +56,16 @@ impl ArchiveType {
             3 => ArchiveType::Gzip,
             4 => ArchiveType::Bzip2,
             5 => ArchiveType::SevenZip,
+            6 => ArchiveType::Lha,
+            7 => ArchiveType::Xz,
+            8 => ArchiveType::Pdf,
+            9 => ArchiveType::Mobi,
             _ => return None,
         })
+    }
+    /// Formats where any file can be read without reading the ones before.
+    fn random_access(self) -> bool {
+        matches!(self, ArchiveType::Zip | ArchiveType::Rar | ArchiveType::Pdf | ArchiveType::Mobi)
     }
 }
 
@@ -60,7 +78,53 @@ pub fn get_name(t: ArchiveType) -> String {
         ArchiveType::Bzip2 => tr("Bzip2 compressed tar archive"),
         ArchiveType::Rar => tr("RAR archive"),
         ArchiveType::SevenZip => tr("7z archive"),
+        ArchiveType::Lha => tr("LHA archive"),
+        ArchiveType::Xz => tr("Xz compressed tar archive"),
+        ArchiveType::Pdf => tr("PDF document"),
+        ArchiveType::Mobi => tr("Kindle book (AZW3/MOBI)"),
     }
+}
+
+/// File name extensions of everything Comix opens as a book.
+pub const ARCHIVE_EXTS: &[&str] = &[
+    "cbz", "cbr", "cbt", "cb7", "zip", "rar", "tar", "gz", "tgz", "bz2", "tbz", "7z", "lha", "lzh", "xz", "txz", "pdf", "azw3", "mobi",
+];
+
+// --------------------------------------------------------------------------
+// Passwords
+// --------------------------------------------------------------------------
+
+/// Error text meaning "ask the user for the password of this archive".
+pub const PW_NEEDED: &str = "\u{1}password-needed";
+/// Error text meaning "the password given for this archive is wrong".
+pub const PW_WRONG: &str = "\u{1}password-wrong";
+
+static PASSWORDS: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+fn pw_key(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Remember the password of <path> for the rest of the session.
+pub fn set_password(path: &Path, pw: &str) {
+    PASSWORDS.lock().unwrap().insert(pw_key(path), pw.to_string());
+    // A RAR unpacked without the password must be unpacked again.
+    let mut last = LAST_RAR.lock().unwrap();
+    if last.as_ref().is_some_and(|d| d.key.0 == pw_key(path)) {
+        *last = None;
+    }
+}
+
+pub fn password(path: &Path) -> Option<String> {
+    PASSWORDS.lock().unwrap().get(&pw_key(path)).cloned()
+}
+
+pub fn is_password_error(e: &str) -> bool {
+    e.ends_with(PW_NEEDED) || e.ends_with(PW_WRONG)
+}
+
+fn pw_error(path: &Path) -> String {
+    if password(path).is_some() { PW_WRONG } else { PW_NEEDED }.to_string()
 }
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp"];
@@ -84,11 +148,23 @@ pub fn archive_mime_type(path: &Path) -> Option<ArchiveType> {
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    let mut head = [0u8; 512];
+    let mut head = [0u8; 1024];
     let n = f.read(&mut head).ok()?;
     let head = &head[..n];
     if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") || head.starts_with(b"PK\x07\x08") {
         return Some(ArchiveType::Zip);
+    }
+    if head.starts_with(b"%PDF-") {
+        return Some(ArchiveType::Pdf);
+    }
+    if n >= 78 && &head[60..68] == b"BOOKMOBI" {
+        return Some(ArchiveType::Mobi);
+    }
+    if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
+        return Some(ArchiveType::Xz);
+    }
+    if n >= 21 && head[2] == b'-' && head[6] == b'-' && [&b"lh"[..], b"lz", b"pm"].contains(&&head[3..5]) {
+        return Some(ArchiveType::Lha);
     }
     if head.starts_with(b"Rar!") {
         return Some(ArchiveType::Rar);
@@ -108,6 +184,10 @@ pub fn archive_mime_type(path: &Path) -> Option<ArchiveType> {
     // Old-style (v7) tar: validate the header checksum.
     if n >= 512 && tar_checksum_ok(head) {
         return Some(ArchiveType::Tar);
+    }
+    // PDF allows some junk before its header.
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Some(ArchiveType::Pdf);
     }
     // Self-extracting / prefixed zip: zip crate can find the central dir.
     if zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).is_ok() {
@@ -142,13 +222,23 @@ fn is_compressed_tar(path: &Path, bz: bool) -> bool {
 }
 
 fn open_tar(path: &Path, t: ArchiveType) -> std::io::Result<tar::Archive<Box<dyn Read + Send>>> {
-    let f = BufReader::new(File::open(path)?);
+    let mut f = BufReader::new(File::open(path)?);
     let r: Box<dyn Read + Send> = match t {
         ArchiveType::Gzip => Box::new(flate2::read::GzDecoder::new(f)),
         ArchiveType::Bzip2 => Box::new(bzip2::read::BzDecoder::new(f)),
+        ArchiveType::Xz => {
+            // lzma-rs has no streaming xz reader: comics fit in memory.
+            let mut out = Vec::new();
+            lzma_rs::xz_decompress(&mut f, &mut out).map_err(|e| std::io::Error::other(e.to_string()))?;
+            Box::new(std::io::Cursor::new(out))
+        }
         _ => Box::new(f),
     };
     Ok(tar::Archive::new(r))
+}
+
+fn is_tar_type(t: ArchiveType) -> bool {
+    matches!(t, ArchiveType::Tar | ArchiveType::Gzip | ArchiveType::Bzip2 | ArchiveType::Xz)
 }
 
 /// A RAR archive unpacked to a temporary directory (removed on drop).
@@ -175,7 +265,7 @@ pub fn cleanup() {
 /// Programs able to unpack RAR, in order of preference. The archive is fed
 /// to tar through stdin and unpacked in the current directory, so that no
 /// path needs to survive its command line encoding.
-fn rar_commands(path: &Path) -> Vec<Command> {
+fn rar_commands(path: &Path, pw: Option<&str>) -> Vec<Command> {
     let mut v = Vec::new();
     let mut tar = |exe: PathBuf| {
         if let Ok(f) = File::open(path) {
@@ -184,11 +274,14 @@ fn rar_commands(path: &Path) -> Vec<Command> {
             v.push(c);
         }
     };
-    if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-        tar(root.join("System32").join("tar.exe"));
-    } else {
-        tar("bsdtar".into());
+    // libarchive cannot decrypt RAR, so it is only tried without a password.
+    if pw.is_none() {
+        if cfg!(windows) {
+            let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+            tar(root.join("System32").join("tar.exe"));
+        } else {
+            tar("bsdtar".into());
+        }
     }
     let pf = |p: &str| ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join(p)).find(|p| p.is_file());
     let (mut unrar, mut seven) = (PathBuf::from("unrar"), PathBuf::from("7z"));
@@ -196,13 +289,28 @@ fn rar_commands(path: &Path) -> Vec<Command> {
         unrar = pf("WinRAR\\UnRAR.exe").unwrap_or(unrar);
         seven = pf("7-Zip\\7z.exe").unwrap_or(seven);
     }
+    let p = match pw {
+        Some(p) => format!("-p{p}"),
+        None => "-p-".into(),
+    };
     let mut c = Command::new(unrar);
-    c.args(["x", "-o+", "-p-", "-idq", "--"]).arg(path).stdin(Stdio::null());
+    c.args(["x", "-o+", &p, "-idp", "--"]).arg(path).stdin(Stdio::null());
     v.push(c);
     let mut c = Command::new(seven);
-    c.args(["x", "-y", "-p-", "--"]).arg(path).stdin(Stdio::null());
+    // 7z wants a non-empty password to fail instead of asking for one.
+    let p7 = match pw {
+        Some(p) => format!("-p{p}"),
+        None => "-p\u{1}".into(),
+    };
+    c.args(["x", "-y", &p7, "--"]).arg(path).stdin(Stdio::null());
     v.push(c);
     v
+}
+
+/// True if a RAR tool's messages say that the archive is encrypted.
+fn mentions_password(out: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(out).to_lowercase();
+    ["password", "encrypt", "passphrase", "contraseña"].iter().any(|w| s.contains(w))
 }
 
 /// Unpack the RAR archive at <path>, or return it if it was the last one.
@@ -214,8 +322,9 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
     if let Some(d) = LAST_RAR.lock().unwrap().as_ref().filter(|d| d.key == key) {
         return Ok(d.clone());
     }
-    let mut started = false;
-    for mut cmd in rar_commands(&path) {
+    let pw = password(&path);
+    let (mut started, mut encrypted) = (false, false);
+    for mut cmd in rar_commands(&path, pw.as_deref()) {
         let dir = std::env::temp_dir().join(format!("comix-rar-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut d = RarDir { key: key.clone(), dir: dir.clone(), files: HashMap::new() };
@@ -224,17 +333,30 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let Ok(status) = cmd.current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null()).status() else { continue };
+        let Ok(out) = cmd.current_dir(&dir).output() else { continue };
         started = true;
         walk(&dir, &dir, &mut d.files);
+        if !out.status.success() && (mentions_password(&out.stderr) || mentions_password(&out.stdout)) {
+            // Files of an encrypted archive come out empty or broken.
+            encrypted = true;
+            continue;
+        }
         // A damaged archive still shows the pages that could be unpacked.
-        if status.success() || !d.files.is_empty() {
+        if out.status.success() || !d.files.is_empty() {
             let d = Arc::new(d);
             *LAST_RAR.lock().unwrap() = Some(d.clone());
             return Ok(d);
         }
     }
-    Err(if started { tr("The RAR archive could not be read.") } else { tr("No program able to read RAR archives was found (bsdtar, unrar or 7z).") })
+    Err(if encrypted {
+        pw_error(&path)
+    } else if pw.is_some() && !started {
+        tr("Encrypted RAR archives need unrar or 7-Zip.")
+    } else if started {
+        tr("The RAR archive could not be read.")
+    } else {
+        tr("No program able to read RAR archives was found (bsdtar, unrar or 7z).")
+    })
 }
 
 /// Regular files below <dir>; links are ignored on purpose.
@@ -264,7 +386,7 @@ pub fn list_files(path: &Path, t: ArchiveType) -> Result<Vec<String>, String> {
                 .map(|s| s.to_string())
                 .collect())
         }
-        ArchiveType::Tar | ArchiveType::Gzip | ArchiveType::Bzip2 => {
+        ArchiveType::Tar | ArchiveType::Gzip | ArchiveType::Bzip2 | ArchiveType::Xz => {
             let mut a = open_tar(path, t).map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             for e in a.entries().map_err(|e| e.to_string())? {
@@ -284,8 +406,7 @@ pub fn list_files(path: &Path, t: ArchiveType) -> Result<Vec<String>, String> {
             Ok(out)
         }
         ArchiveType::SevenZip => {
-            let r = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
-                .map_err(|e| e.to_string())?;
+            let r = open_7z(path)?;
             Ok(r.archive()
                 .files
                 .iter()
@@ -293,7 +414,183 @@ pub fn list_files(path: &Path, t: ArchiveType) -> Result<Vec<String>, String> {
                 .map(|f| f.name().replace('\\', "/"))
                 .collect())
         }
+        ArchiveType::Lha => {
+            let mut out = Vec::new();
+            lha_each(path, |name, _| {
+                out.push(name.to_string());
+                true
+            })?;
+            Ok(out)
+        }
+        ArchiveType::Pdf => {
+            let pdf = open_pdf(path)?;
+            Ok((1..=pdf.pages().len()).map(pdf_page_name).collect())
+        }
+        ArchiveType::Mobi => {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Ok(mobi_images(&data)?.into_iter().map(|(n, _)| n).collect())
+        }
     }
+}
+
+fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<File>, String> {
+    let pw = password(path).map(|p| sevenz_rust2::Password::from(p.as_str())).unwrap_or_else(sevenz_rust2::Password::empty);
+    sevenz_rust2::ArchiveReader::open(path, pw).map_err(|e| match e {
+        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => pw_error(path),
+        e => e.to_string(),
+    })
+}
+
+/// Check that the pages of an encrypted archive can be read, before showing
+/// it: Err(PW_NEEDED / PW_WRONG) means the user must give a password.
+pub fn check_password(path: &Path, t: ArchiveType, first: &str) -> Result<(), String> {
+    match t {
+        ArchiveType::Zip => {
+            let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
+            let r = match password(path) {
+                Some(pw) => z.by_name_decrypt(first, pw.as_bytes()).map(drop),
+                None => z.by_name(first).map(drop),
+            };
+            match r {
+                Err(zip::result::ZipError::UnsupportedArchive(m)) if m == zip::result::ZipError::PASSWORD_REQUIRED => Err(pw_error(path)),
+                Err(zip::result::ZipError::InvalidPassword) => Err(PW_WRONG.into()),
+                _ => Ok(()),
+            }
+        }
+        ArchiveType::SevenZip => {
+            let mut r = open_7z(path)?;
+            match r.read_file(first) {
+                Err(sevenz_rust2::Error::PasswordRequired) | Err(sevenz_rust2::Error::MaybeBadPassword(_)) => Err(pw_error(path)),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+// --------------------------------------------------------------------------
+// LHA, PDF and Kindle books
+// --------------------------------------------------------------------------
+
+/// Call <f> with the name of each file of an LHA archive and the reader
+/// positioned on its data, until <f> returns false.
+fn lha_each(path: &Path, mut f: impl FnMut(&str, &mut delharc::LhaDecodeReader<File>) -> bool) -> Result<(), String> {
+    let mut r = delharc::parse_file(path).map_err(|e| e.to_string())?;
+    loop {
+        if !r.header().is_directory() {
+            let name = r.header().parse_pathname_to_str().replace('\\', "/");
+            if !f(&name, &mut r) {
+                return Ok(());
+            }
+        }
+        match r.next_file() {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn lha_read(r: &mut delharc::LhaDecodeReader<File>) -> Option<Vec<u8>> {
+    if !r.is_decoder_supported() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf).ok()?;
+    r.crc_check().ok()?;
+    Some(buf)
+}
+
+fn pdf_page_name(n: usize) -> String {
+    format!("{n:04}.jpg")
+}
+
+fn open_pdf(path: &Path) -> Result<hayro::hayro_syntax::Pdf, String> {
+    use hayro::hayro_syntax::{LoadPdfError, Pdf};
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let pw = password(path);
+    match Pdf::new_with_password(data, pw.as_deref().unwrap_or("")) {
+        Ok(p) if p.pages().is_empty() => Err(tr("The PDF document could not be read.")),
+        Ok(p) => Ok(p),
+        Err(LoadPdfError::Decryption(_)) => Err(pw_error(path)),
+        Err(_) => Err(tr("The PDF document could not be read.")),
+    }
+}
+
+/// Render page <index> (0-based) at about 2200 px of height, as a JPEG.
+fn pdf_render<'a>(pdf: &'a hayro::hayro_syntax::Pdf, cache: &hayro::RenderCache<'a>, index: usize) -> Option<Vec<u8>> {
+    let page = pdf.pages().get(index)?;
+    let (w, h) = page.render_dimensions();
+    let scale = (2200.0 / h.max(1.0)).min(4000.0 / w.max(1.0)).clamp(0.5, 6.0);
+    let settings = hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE };
+    let pix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hayro::render(page, cache, &Default::default(), &hayro::RenderSettings::default(), &settings)
+    }))
+    .ok()?;
+    let img = image::RgbaImage::from_raw(pix.width() as u32, pix.height() as u32, pix.data_as_u8_slice().to_vec())?;
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92).encode_image(&rgb).ok()?;
+    Some(out.into_inner())
+}
+
+/// Image records of a Mobipocket/KF8 (AZW3) book, in reading order, with
+/// the name they get as pages. Books with DRM are refused.
+pub fn mobi_images(d: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>, String> {
+    let bad = || tr("The book could not be read.");
+    let u16be = |o: usize| d.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let u32be = |o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if d.get(60..68) != Some(b"BOOKMOBI") {
+        return Err(bad());
+    }
+    let n = u16be(76).ok_or_else(bad)?;
+    let offs: Vec<usize> = (0..n).map(|i| u32be(78 + i * 8)).collect::<Option<_>>().ok_or_else(bad)?;
+    let rec = |i: usize| -> Option<std::ops::Range<usize>> {
+        let s = *offs.get(i)?;
+        let e = offs.get(i + 1).copied().unwrap_or(d.len()).min(d.len());
+        (s < e).then_some(s..e)
+    };
+    let r0 = rec(0).ok_or_else(bad)?.start;
+    if u16be(r0 + 12).ok_or_else(bad)? != 0 {
+        return Err(tr("This book is protected with DRM and cannot be read."));
+    }
+    let mut first = 1;
+    let mut thumb = None;
+    if d.get(r0 + 16..r0 + 20) == Some(b"MOBI") {
+        let hl = u32be(r0 + 20).unwrap_or(0);
+        if let Some(fi) = u32be(r0 + 0x6C).filter(|&f| f > 0 && f < n) {
+            first = fi;
+        }
+        // EXTH record 202 points at the thumbnail, a copy of the cover.
+        let ex = r0 + 16 + hl;
+        if u32be(r0 + 0x80).unwrap_or(0) & 0x40 != 0 && d.get(ex..ex + 4) == Some(b"EXTH") {
+            let count = u32be(ex + 8).unwrap_or(0);
+            let mut p = ex + 12;
+            for _ in 0..count.min(10000) {
+                let (Some(t), Some(l)) = (u32be(p), u32be(p + 4)) else { break };
+                if t == 202 && l >= 12 {
+                    thumb = u32be(p + 8).map(|o| first + o);
+                }
+                p += l.max(8);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in first..n {
+        let Some(r) = rec(i) else { continue };
+        if Some(i) == thumb {
+            continue;
+        }
+        let ext = match image::guess_format(&d[r.clone()]) {
+            Ok(image::ImageFormat::Jpeg) => "jpg",
+            Ok(image::ImageFormat::Png) => "png",
+            Ok(image::ImageFormat::Gif) => "gif",
+            Ok(image::ImageFormat::Bmp) => "bmp",
+            _ => continue,
+        };
+        out.push((format!("{:04}.{ext}", out.len() + 1), r));
+    }
+    Ok(out)
 }
 
 /// Shared state between the extracting thread and its readers.
@@ -302,6 +599,8 @@ pub struct Extracted {
     cond: Condvar,
     finished: AtomicBool,
     stop: AtomicBool,
+    /// Files someone is waiting for, extracted next where the format allows.
+    wanted: Mutex<VecDeque<String>>,
 }
 
 impl Extracted {
@@ -311,6 +610,7 @@ impl Extracted {
             cond: Condvar::new(),
             finished: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            wanted: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -320,10 +620,33 @@ impl Extracted {
         self.cond.notify_all();
     }
 
+    fn has(&self, name: &str) -> bool {
+        self.files.lock().unwrap().contains_key(name)
+    }
+
+    /// Next file to extract: a wanted one first, then the given order.
+    fn next(&self, order: &[String], i: &mut usize) -> Option<String> {
+        while let Some(w) = self.wanted.lock().unwrap().pop_front() {
+            if !self.has(&w) {
+                return Some(w);
+            }
+        }
+        while *i < order.len() && self.has(&order[*i]) {
+            *i += 1;
+        }
+        order.get(*i).cloned()
+    }
+
     /// Block until the file <name> has been extracted (or the extraction
     /// ended). Returns None for broken/missing files.
     pub fn wait(&self, name: &str) -> Option<Arc<Vec<u8>>> {
         let mut g = self.files.lock().unwrap();
+        if !g.contains_key(name) && !self.finished.load(Ordering::SeqCst) {
+            let mut w = self.wanted.lock().unwrap();
+            if !w.iter().any(|x| x == name) {
+                w.push_front(name.to_string());
+            }
+        }
         loop {
             if let Some(v) = g.get(name) {
                 return v.clone();
@@ -373,21 +696,52 @@ pub fn extract(path: &Path, t: ArchiveType, files: Vec<String>) -> Arc<Extracted
     shared
 }
 
+/// Extract in priority order, wanted files first (random access formats).
+fn extract_ordered(files: &[String], s: &Extracted, mut get: impl FnMut(&str) -> Option<Vec<u8>>) {
+    let mut i = 0;
+    while !s.stopped() {
+        let Some(name) = s.next(files, &mut i) else { return };
+        let data = get(&name);
+        s.put(&name, data);
+    }
+}
+
 fn extract_thread(path: &Path, t: ArchiveType, files: &[String], s: &Extracted) {
     let wanted: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
     match t {
         ArchiveType::Zip => {
             let Ok(f) = File::open(path) else { return };
             let Ok(mut z) = zip::ZipArchive::new(BufReader::new(f)) else { return };
-            for name in files {
-                if s.stopped() {
-                    return;
-                }
-                let data = read_zip_entry(&mut z, name);
-                s.put(name, data);
-            }
+            let pw = password(path);
+            extract_ordered(files, s, |name| read_zip_entry(&mut z, name, pw.as_deref()));
         }
-        ArchiveType::Tar | ArchiveType::Gzip | ArchiveType::Bzip2 => {
+        ArchiveType::Pdf => {
+            let Ok(pdf) = open_pdf(path) else { return };
+            let cache = hayro::RenderCache::new();
+            extract_ordered(files, s, |name| {
+                let n: usize = name.split('.').next()?.parse().ok()?;
+                pdf_render(&pdf, &cache, n.checked_sub(1)?)
+            });
+        }
+        ArchiveType::Mobi => {
+            let Ok(data) = std::fs::read(path) else { return };
+            let Ok(imgs) = mobi_images(&data) else { return };
+            let map: HashMap<String, std::ops::Range<usize>> = imgs.into_iter().collect();
+            extract_ordered(files, s, |name| map.get(name).map(|r| data[r.clone()].to_vec()));
+        }
+        ArchiveType::Lha => {
+            // Compressed streams: read front to back, like tar.
+            let _ = lha_each(path, |name, r| {
+                if s.stopped() {
+                    return false;
+                }
+                if wanted.contains(name) {
+                    s.put(name, lha_read(r));
+                }
+                true
+            });
+        }
+        ArchiveType::Tar | ArchiveType::Gzip | ArchiveType::Bzip2 | ArchiveType::Xz => {
             // Random access on compressed tars is no good idea (see the
             // original note), so they are read front to back.
             let Ok(mut a) = open_tar(path, t) else { return };
@@ -410,15 +764,10 @@ fn extract_thread(path: &Path, t: ArchiveType, files: &[String], s: &Extracted) 
         }
         ArchiveType::Rar => {
             let Ok(d) = rar_dir(path) else { return };
-            for name in files {
-                if s.stopped() {
-                    return;
-                }
-                s.put(name, d.files.get(name).and_then(|p| std::fs::read(p).ok()));
-            }
+            extract_ordered(files, s, |name| d.files.get(name).and_then(|p| std::fs::read(p).ok()));
         }
         ArchiveType::SevenZip => {
-            let Ok(mut r) = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()) else {
+            let Ok(mut r) = open_7z(path) else {
                 return;
             };
             let _ = r.for_each_entries(|entry, reader| {
@@ -440,8 +789,11 @@ fn extract_thread(path: &Path, t: ArchiveType, files: &[String], s: &Extracted) 
     }
 }
 
-fn read_zip_entry<R: Read + Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
-    let mut f = z.by_name(name).ok()?;
+fn read_zip_entry<R: Read + Seek>(z: &mut zip::ZipArchive<R>, name: &str, pw: Option<&str>) -> Option<Vec<u8>> {
+    let mut f = match pw {
+        Some(p) => z.by_name_decrypt(name, p.as_bytes()).ok()?,
+        None => z.by_name(name).ok()?,
+    };
     let mut buf = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut buf).ok()?;
     Some(buf)
@@ -451,11 +803,10 @@ fn read_zip_entry<R: Read + Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Opt
 pub fn read_single(path: &Path, t: ArchiveType, name: &str) -> Option<Vec<u8>> {
     if t == ArchiveType::Zip {
         let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).ok()?;
-        return read_zip_entry(&mut z, name);
+        return read_zip_entry(&mut z, name, password(path).as_deref());
     }
     if t == ArchiveType::SevenZip {
-        let mut r = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()).ok()?;
-        return r.read_file(name).ok();
+        return open_7z(path).ok()?.read_file(name).ok();
     }
     let ex = extract(path, t, vec![name.to_string()]);
     let d = ex.wait(name);
@@ -485,7 +836,7 @@ pub fn pack_zip(images: &[ImageSource], others: &[ImageSource], archive_path: &P
     for (i, src) in images.iter().enumerate() {
         let ext = src.extension();
         let name = format!("{:0width$} - {}{}", i + 1, base_name, ext, width = width);
-        let data = src.read().ok_or_else(|| format!("Could not read {}", src.display_name()))?;
+        let data = src.read().ok_or_else(|| crate::app::fmt1("Could not read %s", &src.display_name()))?;
         z.start_file(&name, stored).map_err(|e| e.to_string())?;
         z.write_all(&data).map_err(|e| e.to_string())?;
         used.insert(name);
@@ -495,7 +846,7 @@ pub fn pack_zip(images: &[ImageSource], others: &[ImageSource], archive_path: &P
         while used.contains(&name) {
             name = format!("_{}", name);
         }
-        let data = src.read().ok_or_else(|| format!("Could not read {}", name))?;
+        let data = src.read().ok_or_else(|| crate::app::fmt1("Could not read %s", &name))?;
         z.start_file(&name, deflated).map_err(|e| e.to_string())?;
         z.write_all(&data).map_err(|e| e.to_string())?;
         used.insert(name);

@@ -23,9 +23,12 @@ mod imageops;
 mod library;
 mod librarywin;
 mod menu;
+mod openwith;
 mod prefs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_new;
 mod thumbnail;
 
 use std::path::PathBuf;
@@ -89,6 +92,8 @@ fn setup_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(f);
     ctx.set_theme(egui::Theme::Light);
+    // Ctrl+plus/minus/0 belong to Comix (zoom of the page), not to egui.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.all_styles_mut(|s| {
         s.override_font_id = Some(gtk::font());
         s.spacing.item_spacing = vec2(6.0, 4.0);
@@ -116,16 +121,18 @@ fn main() -> eframe::Result {
             _ => path = path.or(Some(PathBuf::from(a))),
         }
     }
-    let prefs = prefs::Prefs::load();
+    let mut prefs = prefs::Prefs::load();
     let lang = i18n::init(&prefs.language);
     let mut page = 1;
+    // "Save and quit" reopens the book where it was left, once.
+    let saved = std::mem::take(&mut prefs.previous_quit_was_quit_and_save);
     // A directory opens its first image.
     if let Some(d) = path.clone().filter(|p| p.is_dir()) {
         let mut v: Vec<PathBuf> = std::fs::read_dir(&d).map(|r| r.flatten().map(|e| e.path()).filter(|p| filehandler::is_image_file(p)).collect()).unwrap_or_default();
         v.sort_by(|a, b| archive::alphanumeric_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         path = v.into_iter().next().or(Some(d));
     }
-    if path.is_none() && prefs.auto_load_last_file && !prefs.path_to_last_file.is_empty() {
+    if path.is_none() && (prefs.auto_load_last_file || saved) && !prefs.path_to_last_file.is_empty() {
         path = Some(PathBuf::from(&prefs.path_to_last_file));
         page = prefs.page_of_last_file as i64;
     }

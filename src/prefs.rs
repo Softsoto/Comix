@@ -7,6 +7,31 @@ pub const ZOOM_MODE_BEST: u8 = 0;
 pub const ZOOM_MODE_WIDTH: u8 = 1;
 pub const ZOOM_MODE_HEIGHT: u8 = 2;
 pub const ZOOM_MODE_MANUAL: u8 = 3;
+pub const ZOOM_MODE_SIZE: u8 = 4;
+
+pub const SORT_NAME: u8 = 0;
+pub const SORT_SIZE: u8 = 1;
+pub const SORT_MODIFIED: u8 = 2;
+
+/// Automatic rotation depending on the page size (MComix).
+pub const AUTOROTATE_NEVER: u8 = 0;
+pub const AUTOROTATE_WIDE_90: u8 = 1;
+pub const AUTOROTATE_WIDE_270: u8 = 2;
+pub const AUTOROTATE_TALL_90: u8 = 3;
+pub const AUTOROTATE_TALL_270: u8 = 4;
+
+/// Statusbar fields.
+pub const STATUS_PAGE: u8 = 1;
+pub const STATUS_RESOLUTION: u8 = 2;
+pub const STATUS_PATH: u8 = 4;
+pub const STATUS_FILENAME: u8 = 8;
+pub const STATUS_FILESIZE: u8 = 16;
+
+/// Library order.
+pub const LIB_SORT_PATH: u8 = 0;
+pub const LIB_SORT_NAME: u8 = 1;
+pub const LIB_SORT_SIZE: u8 = 2;
+pub const LIB_SORT_ADDED: u8 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,6 +86,31 @@ pub struct Prefs {
     pub lib_window_height: f32,
     /// New in the revival: "auto" or a language code.
     pub language: String,
+
+    // Added in 5.1 (features of MComix).
+    pub auto_open_next_directory: bool,
+    pub sort_by: u8,
+    pub sort_descending: bool,
+    pub archive_sort_literal: bool,
+    pub store_last_read_page: bool,
+    pub auto_add_to_recent: bool,
+    pub show_first_page_alone: bool,
+    pub space_between_two_pages: u32,
+    pub fit_to_size_width: u32,
+    pub fit_to_size_height: u32,
+    pub auto_rotate_depending_on_size: u8,
+    pub animation: bool,
+    pub statusbar_fields: u8,
+    /// Action name -> shortcuts, only for the actions the user changed.
+    pub keybindings: std::collections::BTreeMap<String, Vec<String>>,
+    /// "Open with" commands: (label, command line).
+    pub openwith_commands: Vec<(String, String)>,
+    pub escape_quits: bool,
+    pub previous_quit_was_quit_and_save: bool,
+    pub path_of_last_saved_in_filechooser: String,
+    pub lib_sort_key: u8,
+    pub lib_sort_descending: bool,
+    pub scan_watched_on_library_open: bool,
 }
 
 impl Default for Prefs {
@@ -116,6 +166,27 @@ impl Default for Prefs {
             lib_window_width: 0.0,
             lib_window_height: 0.0,
             language: "auto".into(),
+            auto_open_next_directory: true,
+            sort_by: SORT_NAME,
+            sort_descending: false,
+            archive_sort_literal: false,
+            store_last_read_page: true,
+            auto_add_to_recent: true,
+            show_first_page_alone: false,
+            space_between_two_pages: 2,
+            fit_to_size_width: 0,
+            fit_to_size_height: 1800,
+            auto_rotate_depending_on_size: AUTOROTATE_NEVER,
+            animation: true,
+            statusbar_fields: STATUS_PAGE | STATUS_RESOLUTION | STATUS_FILENAME,
+            keybindings: Default::default(),
+            openwith_commands: Vec::new(),
+            escape_quits: false,
+            previous_quit_was_quit_and_save: false,
+            path_of_last_saved_in_filechooser: home_dir().to_string_lossy().into_owned(),
+            lib_sort_key: LIB_SORT_PATH,
+            lib_sort_descending: false,
+            scan_watched_on_library_open: true,
         }
     }
 }

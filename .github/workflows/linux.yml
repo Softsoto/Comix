@@ -23,6 +23,8 @@ jobs:
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-0 \
             libwayland-dev libgl1-mesa-dev libgl1-mesa-dri libegl1 \
             libarchive-tools xvfb x11-apps imagemagick
+          # unrar (multiverse) lets the test of encrypted RAR run for real.
+          sudo apt-get install -y --no-install-recommends unrar || true
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -54,12 +56,15 @@ jobs:
           }
           name=visor shoot tests/fixtures/prueba-rar5.cbr
           name=biblioteca shoot -l
+          cargo test --locked write_demo_pdf -- --ignored
+          name=pdf shoot target/demo.pdf
           ls -l shots
 
       - name: Package
         run: |
           set -e
-          d=Comix-5.0.0-linux-x64
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          d=Comix-$v-linux-x64
           mkdir -p $d
           cp target/release/comix packaging/linux/comix.desktop packaging/linux/install.sh \
              assets/icons/comix/comix.svg README.md COPYING THIRD-PARTY.txt $d/
@@ -73,6 +78,6 @@ jobs:
         with:
           name: comix-linux
           path: |
-            Comix-5.0.0-linux-x64.tar.gz
-            Comix-5.0.0-linux-x64.tar.gz.sha256
+            Comix-*-linux-x64.tar.gz
+            Comix-*-linux-x64.tar.gz.sha256
             shots/*.png

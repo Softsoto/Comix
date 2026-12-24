@@ -548,6 +548,11 @@ fn entry_frame(p: &Painter, r: Rect, focused: bool, enabled: bool) {
 
 /// Single line text entry. Returns the TextEdit response.
 pub fn entry(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text_buf: &mut String, width: f32) -> Response {
+    entry_ex(ui, id_salt, text_buf, width, false)
+}
+
+/// Text entry; <secret> hides the text (passwords).
+pub fn entry_ex(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text_buf: &mut String, width: f32, secret: bool) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 25.0), Sense::hover());
     let id = ui.make_persistent_id(id_salt);
     let focused = ui.ctx().memory(|m| m.has_focus(id));
@@ -560,6 +565,7 @@ pub fn entry(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text_
         .text_color(TEXT)
         .margin(egui::Margin::ZERO)
         .align(Align2::LEFT_CENTER)
+        .password(secret)
         .desired_width(inner.width());
     ui.put(inner, te)
 }

@@ -55,6 +55,225 @@ pub enum Act {
     ClearRecent,
     /// Actions owned by other windows (library, editors).
     Custom(u32),
+    // Added in 5.1 (features of MComix).
+    ForwardTen,
+    BackTen,
+    NextArchive,
+    PreviousArchive,
+    NextDirectory,
+    PreviousDirectory,
+    FitSize,
+    SaveAndQuit,
+    Refresh,
+    Minimize,
+    CopyPage,
+    SavePage,
+    DeleteFile,
+    Osd,
+    InvertColors,
+    /// Run the "Open with" command number n (0-based).
+    OpenWith(usize),
+    EditCommands,
+    AutoRotate(u8),
+    StatusField(u8),
+}
+
+/// An action the user can give keyboard shortcuts to.
+pub struct Binding {
+    pub act: Act,
+    /// Stable name used in the preferences file.
+    pub name: &'static str,
+    /// Label (msgid) shown in the shortcuts list.
+    pub label: &'static str,
+    pub defaults: &'static [&'static str],
+}
+
+macro_rules! b {
+    ($act:expr, $name:literal, $label:literal, [$($k:literal),*]) => {
+        Binding { act: $act, name: $name, label: $label, defaults: &[$($k),*] }
+    };
+}
+
+/// Every action with a shortcut, in the order of the shortcuts list.
+pub const BINDINGS: &[Binding] = &[
+    b!(Act::NextPage, "next_page", "_Next page", ["PageDown"]),
+    b!(Act::PreviousPage, "previous_page", "_Previous page", ["PageUp", "Backspace"]),
+    b!(Act::FirstPage, "first_page", "_First page", ["Home"]),
+    b!(Act::LastPage, "last_page", "_Last page", ["End"]),
+    b!(Act::ForwardTen, "forward_ten", "Forward ten pages", ["Shift+PageDown"]),
+    b!(Act::BackTen, "back_ten", "Back ten pages", ["Shift+PageUp"]),
+    b!(Act::NextArchive, "next_archive", "Next archive", ["Ctrl+N"]),
+    b!(Act::PreviousArchive, "previous_archive", "Previous archive", ["Ctrl+P"]),
+    b!(Act::NextDirectory, "next_directory", "Next directory", ["Ctrl+Shift+N"]),
+    b!(Act::PreviousDirectory, "previous_directory", "Previous directory", ["Ctrl+Shift+P"]),
+    b!(Act::Slideshow, "slideshow", "Run _slideshow", ["Ctrl+S"]),
+    b!(Act::ZoomIn, "zoom_in", "_Zoom in", ["Plus", "Equals"]),
+    b!(Act::ZoomOut, "zoom_out", "Zoom _out", ["Minus"]),
+    b!(Act::ZoomOriginal, "zoom_original", "O_riginal size", ["Ctrl+0"]),
+    b!(Act::BestFit, "best_fit_mode", "_Best fit mode", ["B"]),
+    b!(Act::FitWidth, "fit_width_mode", "Fit _width mode", ["W"]),
+    b!(Act::FitHeight, "fit_height_mode", "Fit _height mode", ["H"]),
+    b!(Act::FitSize, "fit_size_mode", "Fit to _size mode", ["S"]),
+    b!(Act::FitManual, "fit_manual_mode", "M_anual zoom mode", ["A"]),
+    b!(Act::Fullscreen, "fullscreen", "_Fullscreen", ["F", "F11"]),
+    b!(Act::DoublePage, "double_page", "_Double page mode", ["D"]),
+    b!(Act::MangaMode, "manga_mode", "_Manga mode", ["M"]),
+    b!(Act::Lens, "lens", "Magnifying _glass", ["G"]),
+    b!(Act::EnhanceImage, "enhance_image", "_Enhance image...", ["E"]),
+    b!(Act::InvertColors, "invert_colors", "_Invert colours", []),
+    b!(Act::Rotate90, "rotate_90", "_Rotate 90 degrees CW", ["R"]),
+    b!(Act::Rotate270, "rotate_270", "Rotat_e 90 degrees CCW", ["Shift+R"]),
+    b!(Act::Rotate180, "rotate_180", "Rotate 180 de_grees", []),
+    b!(Act::FlipHoriz, "flip_horiz", "Fli_p horizontally", []),
+    b!(Act::FlipVert, "flip_vert", "Flip _vertically", []),
+    b!(Act::KeepTransformation, "keep_transformation", "_Keep transformation", ["K"]),
+    b!(Act::Menubar, "menubar", "_Menubar", ["Ctrl+M"]),
+    b!(Act::Toolbar, "toolbar", "_Toolbar", []),
+    b!(Act::Statusbar, "statusbar", "St_atusbar", []),
+    b!(Act::Scrollbar, "scrollbar", "S_crollbars", []),
+    b!(Act::Thumbnails, "thumbnails", "Th_umbnails", ["F9"]),
+    b!(Act::HideAll, "hide_all", "H_ide all", ["I"]),
+    b!(Act::Osd, "osd_panel", "Show page information", ["Tab"]),
+    b!(Act::Open, "open", "_Open...", ["Ctrl+O"]),
+    b!(Act::Library, "library", "_Library...", ["Ctrl+L"]),
+    b!(Act::Refresh, "refresh_archive", "Re_fresh", ["Ctrl+R"]),
+    b!(Act::Properties, "properties", "_Properties", ["Alt+Enter"]),
+    b!(Act::Comments, "comments", "_View comments...", ["C"]),
+    b!(Act::EditArchive, "edit_archive", "_Edit archive...", []),
+    b!(Act::CopyPage, "copy_page", "_Copy page", ["Ctrl+C"]),
+    b!(Act::SavePage, "extract_page", "_Save page as...", ["Ctrl+Shift+S"]),
+    b!(Act::DeleteFile, "delete", "Move to _trash...", ["Delete"]),
+    b!(Act::AddBookmark, "add_bookmark", "_Add bookmark", ["Ctrl+D"]),
+    b!(Act::EditBookmarks, "edit_bookmarks", "_Edit bookmarks...", ["Ctrl+B"]),
+    b!(Act::Preferences, "preferences", "Pr_eferences", []),
+    b!(Act::Minimize, "minimize", "Mi_nimize", ["N"]),
+    b!(Act::Close, "close", "_Close", ["Ctrl+W"]),
+    b!(Act::SaveAndQuit, "save_and_quit", "_Save and quit", ["Ctrl+Shift+Q"]),
+    b!(Act::Quit, "quit", "_Quit", ["Ctrl+Q"]),
+    b!(Act::OpenWith(0), "execute_command_1", "Run command 1", ["1"]),
+    b!(Act::OpenWith(1), "execute_command_2", "Run command 2", ["2"]),
+    b!(Act::OpenWith(2), "execute_command_3", "Run command 3", ["3"]),
+    b!(Act::OpenWith(3), "execute_command_4", "Run command 4", ["4"]),
+    b!(Act::OpenWith(4), "execute_command_5", "Run command 5", ["5"]),
+    b!(Act::OpenWith(5), "execute_command_6", "Run command 6", ["6"]),
+    b!(Act::OpenWith(6), "execute_command_7", "Run command 7", ["7"]),
+    b!(Act::OpenWith(7), "execute_command_8", "Run command 8", ["8"]),
+    b!(Act::OpenWith(8), "execute_command_9", "Run command 9", ["9"]),
+];
+
+/// A key with its modifiers, written like "Ctrl+Shift+N".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shortcut {
+    pub key: egui::Key,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Shortcut {
+    pub fn parse(s: &str) -> Option<Shortcut> {
+        let mut sc = Shortcut { key: egui::Key::A, ctrl: false, shift: false, alt: false };
+        let mut key = None;
+        for part in s.split('+').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" => sc.ctrl = true,
+                "shift" => sc.shift = true,
+                "alt" => sc.alt = true,
+                "" => key = Some(egui::Key::Plus), // "Ctrl++"
+                _ => key = Some(egui::Key::from_name(part)?),
+            }
+        }
+        sc.key = key?;
+        Some(sc)
+    }
+
+    /// Text stored in the preferences ("Ctrl+Shift+N").
+    pub fn to_config(self) -> String {
+        let mut s = String::new();
+        for (on, m) in [(self.ctrl, "Ctrl+"), (self.shift, "Shift+"), (self.alt, "Alt+")] {
+            if on {
+                s.push_str(m);
+            }
+        }
+        s.push_str(self.key.name());
+        s
+    }
+
+    /// Text shown in menus.
+    pub fn label(self) -> String {
+        let k = match self.key {
+            egui::Key::PageDown => "Page Down",
+            egui::Key::PageUp => "Page Up",
+            egui::Key::Plus => "+",
+            egui::Key::Minus => "-",
+            egui::Key::Equals => "=",
+            egui::Key::Enter => "Return",
+            k => k.name(),
+        };
+        let mut s = self.to_config();
+        s.truncate(s.len() - self.key.name().len());
+        s + k
+    }
+
+    /// Keys whose symbol needs Shift on some keyboards (+ on a US layout).
+    fn shift_free(self) -> bool {
+        use egui::Key::*;
+        matches!(self.key, Plus | Minus | Equals | Colon | Comma | Period | Semicolon | Slash | Backslash | Questionmark | Exclamationmark | Quote)
+    }
+
+    pub fn matches(self, key: egui::Key, m: egui::Modifiers) -> bool {
+        self.key == key && self.ctrl == m.command && self.alt == m.alt && (self.shift == m.shift || (!self.shift && self.shift_free()))
+    }
+}
+
+/// The shortcuts in force: the defaults, with the user's changes.
+#[derive(Clone, Default)]
+pub struct Keymap {
+    keys: Vec<(Act, Vec<Shortcut>)>,
+}
+
+impl Keymap {
+    pub fn new(custom: &std::collections::BTreeMap<String, Vec<String>>) -> Self {
+        let keys = BINDINGS
+            .iter()
+            .map(|b| {
+                let list: Vec<String> = custom.get(b.name).cloned().unwrap_or_else(|| b.defaults.iter().map(|s| s.to_string()).collect());
+                (b.act, list.iter().filter_map(|s| Shortcut::parse(s)).collect())
+            })
+            .collect();
+        Keymap { keys }
+    }
+
+    pub fn lookup(&self, key: egui::Key, m: egui::Modifiers) -> Option<Act> {
+        self.keys.iter().find(|(_, v)| v.iter().any(|s| s.matches(key, m))).map(|(a, _)| *a)
+    }
+
+    pub fn get(&self, act: Act) -> &[Shortcut] {
+        self.keys.iter().find(|(a, _)| *a == act).map(|(_, v)| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// The first shortcut of <act>, as shown in menus.
+    pub fn accel(&self, act: Act) -> String {
+        self.get(act).first().map(|s| s.label()).unwrap_or_default()
+    }
+}
+
+/// Bind <sc> to the action <name> only (taking it from any other action),
+/// writing the result in <custom> (the preferences).
+pub fn rebind(custom: &mut std::collections::BTreeMap<String, Vec<String>>, name: &str, sc: Option<Shortcut>) -> Option<&'static str> {
+    let km = Keymap::new(custom);
+    let mut taken = None;
+    if let Some(sc) = sc {
+        for (b, (_, list)) in BINDINGS.iter().zip(&km.keys) {
+            if b.name != name && list.contains(&sc) {
+                let rest: Vec<String> = list.iter().filter(|s| **s != sc).map(|s| s.to_config()).collect();
+                custom.insert(b.name.to_string(), rest);
+                taken = Some(b.label);
+            }
+        }
+    }
+    custom.insert(name.to_string(), sc.map(|s| vec![s.to_config()]).unwrap_or_default());
+    taken
 }
 
 #[derive(Clone, Copy, PartialEq)]

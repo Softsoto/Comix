@@ -188,7 +188,16 @@ fn write_rar_sources() {
 fn spanish_is_complete() {
     crate::i18n::init("es");
     let mut missing = std::collections::BTreeSet::new();
-    for src in [include_str!("app.rs"), include_str!("dialogs.rs"), include_str!("librarywin.rs"), include_str!("filehandler.rs")] {
+    for src in [
+        include_str!("app.rs"),
+        include_str!("dialogs.rs"),
+        include_str!("librarywin.rs"),
+        include_str!("filehandler.rs"),
+        include_str!("menu.rs"),
+        include_str!("archive.rs"),
+        include_str!("library.rs"),
+        include_str!("openwith.rs"),
+    ] {
         for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
             let l = line.replace("\\\"", "\u{1}");
             for s in l.split('"').skip(1).step_by(2) {
@@ -201,7 +210,7 @@ fn spanish_is_complete() {
         }
     }
     let names = include_str!("dialogs.rs");
-    missing.retain(|s| !names.contains(&format!("(\"{s}\", \"")) && !s.starts_with("Copyright") && !["OK", "Page Up", "Page Down"].contains(&s.as_str()));
+    missing.retain(|s| !names.contains(&format!("(\"{s}\", \"")) && !s.starts_with("Copyright") && !["OK", "Page Up", "Page Down", r"C:\My Files\x.png"].contains(&s.as_str()));
     assert!(missing.is_empty(), "sin traducir: {missing:#?}");
 }
 /// Regenerates assets/comix.ico from the original SVG.

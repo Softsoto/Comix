@@ -105,3 +105,47 @@ impl RecentFiles {
         }
     }
 }
+
+fn reading_path() -> PathBuf {
+    crate::prefs::data_dir().join("reading.json")
+}
+
+/// Where the reader left each book: archive path -> (page, number of pages).
+#[derive(Default)]
+pub struct ReadingLog {
+    pub pages: std::collections::BTreeMap<String, (usize, usize)>,
+}
+
+impl ReadingLog {
+    /// How many books are remembered.
+    pub const MAX: usize = 500;
+
+    pub fn load() -> Self {
+        let pages = std::fs::read_to_string(reading_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        ReadingLog { pages }
+    }
+
+    /// Page to continue <path> at, if it was left before its last page.
+    pub fn resume_page(&self, path: &std::path::Path) -> Option<usize> {
+        let (page, total) = *self.pages.get(path.to_string_lossy().as_ref())?;
+        (page > 1 && page < total).then_some(page)
+    }
+
+    pub fn set(&mut self, path: &std::path::Path, page: usize, total: usize) {
+        self.pages.insert(path.to_string_lossy().into_owned(), (page, total));
+        // Forget books that no longer exist when the list gets long.
+        if self.pages.len() > Self::MAX {
+            self.pages.retain(|p, _| std::path::Path::new(p).exists());
+        }
+    }
+
+    pub fn save(&self) {
+        let p = reading_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(s) = serde_json::to_string(&self.pages) {
+            let _ = std::fs::write(p, s);
+        }
+    }
+}

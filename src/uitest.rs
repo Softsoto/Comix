@@ -376,7 +376,9 @@ fn sandbox() -> tempfile::TempDir {
 }
 
 fn es() -> Prefs {
-    Prefs { language: "es".into(), ..Default::default() }
+    // The library is shared by the tests running at the same time: opening
+    // a book must not add it to "Recent" there (tested on its own).
+    Prefs { language: "es".into(), auto_add_to_recent: false, ..Default::default() }
 }
 
 #[test]
@@ -560,6 +562,181 @@ fn ui_library() {
     d.click(&lib, &t("Open"));
     d.settle();
     assert!(d.app.fh.file_loaded && d.app.library.is_none(), "Open loads the book");
+}
+
+/// What was added in 5.1, through the interface.
+#[test]
+fn ui_new_features() {
+    use std::io::Write;
+    let dir = sandbox();
+    let t = crate::i18n::tr;
+    let tm = crate::i18n::trm;
+    let a = dir.path().join("Serie").join("Tomo 1.cbz");
+    std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+    make_comic(&a, 0, 12);
+    make_comic(&dir.path().join("Serie").join("Tomo 2.cbz"), 20, 3);
+    let mut d = Driver::new(es(), Some(a.clone()), vec2(760.0, 820.0), 1.0);
+    assert!(d.app.fh.file_loaded);
+
+    // Go menu with the new entries, and skipping ten pages.
+    d.click(MAIN, &tm("_Go"));
+    assert!(d.has(MAIN, &t("Forward ten pages")) && d.has(MAIN, &t("Next directory")));
+    d.shot(MAIN, "50-menu-ir");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.click(MAIN, &tm("_File"));
+    assert!(d.has(MAIN, &tm("Open _with")));
+    d.shot(MAIN, "50a-menu-archivo");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.click(MAIN, &tm("_View"));
+    d.shot(MAIN, "50b-menu-ver");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.key(MAIN, Key::PageDown, Modifiers::SHIFT);
+    assert_eq!(d.page(), 11);
+    d.key(MAIN, Key::PageUp, Modifiers::SHIFT);
+    assert_eq!(d.page(), 1);
+    d.key(MAIN, Key::N, Modifiers::COMMAND);
+    d.settle();
+    assert!(d.app.fh.get_pretty_current_filename().contains("Tomo 2"), "Ctrl+N opens the next archive");
+    d.key(MAIN, Key::P, Modifiers::COMMAND);
+    d.settle();
+    assert!(d.app.fh.get_pretty_current_filename().contains("Tomo 1"));
+
+    // Reading position: leave Tomo 1 at page 5, open Tomo 2, come back.
+    d.app.set_page(5);
+    d.settle();
+    let b = dir.path().join("Serie").join("Tomo 2.cbz");
+    d.app.open_file(&b, 1);
+    d.app.open_file(&a, 1);
+    d.settle();
+    assert_eq!(d.page(), 5, "continues where it was left");
+    assert!(d.has(MAIN, &super::fmt1("Continuing at page %d.", &5)), "and says so");
+
+    // Ctrl+wheel zooms from best fit (switching to manual zoom).
+    let mid = pos2(380.0, 400.0);
+    d.send(MAIN, Event::PointerMoved(mid));
+    d.send(MAIN, Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::COMMAND });
+    d.settle();
+    assert_eq!(d.app.zoom_mode, crate::prefs::ZOOM_MODE_MANUAL);
+    assert!(d.app.manual_zoom > 50.0 && d.app.manual_zoom < 200.0, "{}", d.app.manual_zoom);
+    d.act(Act::BestFit);
+
+    // Page information (Tab) and statusbar fields (right click).
+    d.key(MAIN, Key::Tab, Modifiers::NONE);
+    assert!(d.has(MAIN, "Tomo 1.cbz"));
+    d.shot(MAIN, "51-osd");
+    let sb = pos2(300.0, 820.0 - 10.0);
+    d.click_at(MAIN, sb, PointerButton::Secondary);
+    assert!(d.has(MAIN, &t("File size")));
+    d.shot(MAIN, "52-barra-de-estado");
+    d.click(MAIN, &t("Path"));
+    assert!(d.app.prefs.statusbar_fields & crate::prefs::STATUS_PATH != 0);
+    assert!(d.has(MAIN, &dir.path().join("Serie").display().to_string()) || d.has(MAIN, "Serie"));
+
+    // Fit to size, double page with the cover alone and a wide gap.
+    d.app.prefs.fit_to_size_height = 400;
+    d.act(Act::FitSize);
+    assert_eq!(d.app.zoom_mode, crate::prefs::ZOOM_MODE_SIZE);
+    d.shot(MAIN, "53-tamano-fijo");
+    d.act(Act::BestFit);
+    d.app.prefs.show_first_page_alone = true;
+    d.app.prefs.space_between_two_pages = 24;
+    d.act(Act::FirstPage);
+    d.act(Act::DoublePage);
+    assert!(!d.app.displayed_double(), "the cover is alone");
+    d.act(Act::NextPage);
+    assert!(d.app.displayed_double());
+    d.shot(MAIN, "54-doble-pagina-espacio");
+    d.act(Act::DoublePage);
+
+    // Invert colours.
+    let before = d.app.left_image.as_ref().unwrap().get_pixel(3, 3).0;
+    d.act(Act::InvertColors);
+    let after = d.app.left_image.as_ref().unwrap().get_pixel(3, 3).0;
+    assert_eq!(after[0], 255 - before[0]);
+    d.shot(MAIN, "55-invertido");
+    d.act(Act::InvertColors);
+
+    // Preferences: the new tabs.
+    let prefs = t("Preferences");
+    d.act(Act::Preferences);
+    d.shot(&prefs, "56a-prefs-apariencia");
+    d.click(&prefs, &t("Display"));
+    d.shot(&prefs, "56b-prefs-visor");
+    d.click(&prefs, &t("Behaviour"));
+    d.shot(&prefs, "56-prefs-comportamiento");
+    d.click(&prefs, &t("Shortcuts"));
+    d.shot(&prefs, "57-prefs-atajos");
+    // Give "Next page" the key J.
+    d.click(&prefs, &t("Next page").replace('_', ""));
+    d.click(&prefs, &t("Change..."));
+    assert!(d.has(&prefs, &t("Press a key...")));
+    d.key(&prefs, Key::J, Modifiers::NONE);
+    assert_eq!(d.app.keymap.lookup(Key::J, Modifiers::NONE), Some(Act::NextPage));
+    d.click(&prefs, &t("Open with"));
+    d.click(&prefs, &t("Add command"));
+    d.shot(&prefs, "58-prefs-abrir-con");
+    assert_eq!(d.app.prefs.openwith_commands.len(), 1);
+    d.close(&prefs);
+    let p = d.page();
+    d.key(MAIN, Key::J, Modifiers::NONE);
+    assert_eq!(d.page(), p + 1, "the new key works");
+
+    // Animated GIF in a folder of images.
+    let gifs = dir.path().join("gifs");
+    std::fs::create_dir_all(&gifs).unwrap();
+    let mut out = Vec::new();
+    {
+        let mut e = image::codecs::gif::GifEncoder::new(&mut out);
+        for v in [30u8, 220] {
+            let f = image::Frame::from_parts(RgbaImage::from_pixel(60, 60, Rgba([v, v, v, 255])), 0, 0, image::Delay::from_numer_denom_ms(80, 1));
+            e.encode_frame(f).unwrap();
+        }
+    }
+    std::fs::File::create(gifs.join("anim.gif")).unwrap().write_all(&out).unwrap();
+    d.app.open_file(&gifs.join("anim.gif"), 1);
+    d.settle();
+    let f0 = d.app.left_image.as_ref().unwrap().get_pixel(30, 30)[0];
+    let mut changed = false;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        d.step();
+        if d.app.left_image.as_ref().unwrap().get_pixel(30, 30)[0] != f0 {
+            changed = true;
+            break;
+        }
+    }
+    assert!(changed, "the animation plays");
+
+    // Password prompt.
+    let sec = dir.path().join("Secreto.cbz");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&sec).unwrap());
+        let o = zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "clave");
+        z.start_file("p1.jpg", o).unwrap();
+        z.write_all(&comic_page(3, 620, 900)).unwrap();
+        z.finish().unwrap();
+    }
+    d.app.open_file(&sec, 1);
+    d.settle();
+    assert!(!d.app.fh.file_loaded);
+    assert!(d.has("Comix", &t("Enter the password")));
+    d.send("Comix", Event::Text("clave".into()));
+    assert!(!d.has("Comix", "clave"), "the password is hidden");
+    d.shot("Comix", "59-contrasena");
+    d.click("Comix", &t("OK"));
+    d.settle();
+    assert!(d.app.fh.file_loaded, "opens with the password");
+
+    // Library: sort and watched folders.
+    let lib = t("Library");
+    d.act(Act::Library);
+    d.settle();
+    assert!(d.has(&lib, &t("Sort by")));
+    d.click(&lib, &t("Watched folders..."));
+    assert!(d.has(&t("Watched folders"), &t("Scan now")));
+    d.shot(&t("Watched folders"), "60-carpetas-vigiladas");
+    d.close(&t("Watched folders"));
+    d.shot(&lib, "61-biblioteca-orden");
 }
 
 #[test]

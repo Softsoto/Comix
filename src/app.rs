@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use egui::{pos2, vec2, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, Id, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand};
 use image::RgbaImage;
 
-use crate::bookmarks::{Bookmark, BookmarksStore, RecentFiles};
+use crate::bookmarks::{Bookmark, BookmarksStore, ReadingLog, RecentFiles};
 use crate::filehandler::{Entry, FileHandler, Nav};
 use crate::gtk::{self, shade, BG, FG};
 use crate::i18n::{pyfmt, tr, trm};
 use crate::icons::Icons;
 use crate::imageops::{self, Enhance};
-use crate::menu::{self, Act, Item, MenuResult, PopupState};
-use crate::prefs::{self, Prefs, ZOOM_MODE_BEST, ZOOM_MODE_HEIGHT, ZOOM_MODE_MANUAL, ZOOM_MODE_WIDTH};
+use crate::menu::{self, Act, Item, Keymap, MenuResult, PopupState};
+use crate::prefs::{self, Prefs, ZOOM_MODE_BEST, ZOOM_MODE_HEIGHT, ZOOM_MODE_MANUAL, ZOOM_MODE_SIZE, ZOOM_MODE_WIDTH};
 
 pub const MENUBAR_H: f32 = 25.0;
 pub const TOOLBAR_H: f32 = 38.0;
@@ -118,6 +118,23 @@ pub struct App {
     show_library_on_start: bool,
     started: bool,
     pub quit_requested: bool,
+
+    // Added in 5.1.
+    pub keymap: Keymap,
+    pub reading: ReadingLog,
+    clipboard: Option<arboard::Clipboard>,
+    /// The page information box (Tab) is shown until this time.
+    osd_until: Option<Instant>,
+    /// Animated page: when it started and which frame is shown.
+    anim: Option<(Instant, usize)>,
+    anim_redraw: bool,
+    /// Zoom (%) of the first displayed page, for Ctrl+wheel from any mode.
+    scale_pct: f64,
+    status_path: String,
+    status_size: String,
+    status_popup: Option<Pos2>,
+    /// Keep the status message through the next redraw.
+    msg_sticky: bool,
 }
 
 impl App {
@@ -134,9 +151,20 @@ impl App {
             is_double_page: prefs.default_double_page,
             is_manga_mode: prefs.default_manga_mode,
             is_virtual_double_page: false,
-            zoom_mode: prefs.default_zoom_mode.min(3),
+            zoom_mode: prefs.default_zoom_mode.min(ZOOM_MODE_SIZE),
             manual_zoom: 100.0,
             enhancer: Enhance::default(),
+            keymap: Keymap::new(&prefs.keybindings),
+            reading: ReadingLog::load(),
+            clipboard: None,
+            osd_until: None,
+            anim: None,
+            anim_redraw: false,
+            scale_pct: 100.0,
+            status_path: String::new(),
+            status_size: String::new(),
+            status_popup: None,
+            msg_sticky: false,
             prefs,
             fh: FileHandler::new(),
             icons,
@@ -200,7 +228,9 @@ impl App {
     }
 
     pub fn draw_image(&mut self, at_bottom: bool, scroll: bool) {
-        if self.redraw.is_none() {
+        if self.redraw.is_none() || self.anim_redraw {
+            // A real redraw replaces a pending animation frame.
+            self.anim_redraw = false;
             self.redraw = Some((at_bottom, scroll));
         }
     }
@@ -209,10 +239,36 @@ impl App {
         self.status_message = Some(m);
     }
 
+    /// Open a file chosen by the user: archives continue at the page where
+    /// they were left (if that preference is set).
     pub fn open_file(&mut self, path: &Path, start_page: i64) {
+        let mut page = start_page;
+        let mut resumed = None;
+        if start_page == 1 && self.prefs.store_last_read_page && path.is_file() {
+            if let Some(p) = self.reading.resume_page(path) {
+                page = p as i64;
+                resumed = Some(p);
+            }
+        }
+        self.open_file_at(path, page);
+        if let (Some(p), true) = (resumed, self.fh.file_loaded) {
+            self.set_message(fmt1("Continuing at page %d.", &p));
+            self.msg_sticky = true;
+        }
+    }
+
+    /// Open <path> at <start_page> (0 = the last page).
+    pub fn open_file_at(&mut self, path: &Path, start_page: i64) {
+        self.remember_page();
         let r = self.fh.open_file(path, start_page, self.is_double_page, &self.prefs);
         self.status_message = None;
+        self.anim = None;
         if let Err(m) = r {
+            if crate::archive::is_password_error(&m) {
+                self.ask_password(path, start_page, m == crate::archive::PW_WRONG);
+                self.clear();
+                return;
+            }
             self.set_message(m);
             if !self.fh.file_loaded {
                 self.clear();
@@ -220,6 +276,9 @@ impl App {
         }
         if self.fh.file_loaded && self.prefs.store_recent_file_info {
             self.recent.add(path);
+        }
+        if self.fh.file_loaded && self.fh.archive_type.is_some() && self.prefs.auto_add_to_recent {
+            crate::librarywin::add_to_recent_collection(path.to_path_buf());
         }
         if let Some(parent) = path.parent() {
             self.prefs.path_of_last_browsed_in_filechooser = parent.to_string_lossy().into_owned();
@@ -229,9 +288,31 @@ impl App {
         self.new_page(false);
     }
 
+    fn ask_password(&mut self, path: &Path, page: i64, wrong: bool) {
+        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let secondary = if wrong { tr("The password is not correct. Try again.") } else { fmt1("%s is protected with a password.", &name) };
+        let mut m = crate::dialogs::Msg::new("dialog-question", tr("Enter the password"), secondary, crate::dialogs::Buttons::OkCancel, crate::dialogs::MainMsg::Password(path.to_path_buf(), page));
+        m.entry = Some(String::new());
+        m.secret = true;
+        self.dialogs.msg = Some(m);
+    }
+
+    /// Store the page of the open archive in the reading log.
+    fn remember_page(&mut self) {
+        if !self.prefs.store_last_read_page || !self.fh.file_loaded || self.fh.archive_type.is_none() {
+            return;
+        }
+        if let Some(p) = self.fh.get_path_to_base() {
+            self.reading.set(&p, self.fh.get_current_page(), self.fh.get_number_of_pages());
+            self.reading.save();
+        }
+    }
+
     pub fn close_file(&mut self) {
+        self.remember_page();
         self.fh.close_file();
         self.clear();
+        self.anim = None;
         self.dialogs.on_file_changed();
     }
 
@@ -268,7 +349,7 @@ impl App {
         match nav {
             Nav::Changed => self.new_page(at_bottom),
             Nav::Same => {}
-            Nav::OpenFile(p, page) => self.open_file(&p, page),
+            Nav::OpenFile(p, page) => self.open_file_at(&p, page),
         }
     }
 
@@ -341,8 +422,12 @@ impl App {
             Act::Properties | Act::EditArchive | Act::Close | Act::Slideshow | Act::Rotate90 | Act::Rotate180 | Act::Rotate270
             | Act::FlipHoriz | Act::FlipVert | Act::NextPage | Act::PreviousPage | Act::FirstPage | Act::LastPage | Act::AddBookmark => loaded,
             Act::Comments => loaded && self.fh.get_number_of_comments() > 0,
-            Act::ZoomIn | Act::ZoomOut | Act::ZoomOriginal => self.zoom_mode == ZOOM_MODE_MANUAL,
+            Act::ZoomIn | Act::ZoomOut | Act::ZoomOriginal => loaded || self.zoom_mode == ZOOM_MODE_MANUAL,
             Act::Toolbar | Act::Menubar | Act::Statusbar | Act::Scrollbar | Act::Thumbnails => !self.prefs.hide_all,
+            Act::ForwardTen | Act::BackTen | Act::Refresh | Act::CopyPage | Act::SavePage | Act::Osd | Act::NextDirectory | Act::PreviousDirectory => loaded,
+            Act::NextArchive | Act::PreviousArchive => loaded && self.fh.archive_type.is_some(),
+            Act::DeleteFile => loaded && self.fh.get_real_path().is_some(),
+            Act::OpenWith(i) => loaded && self.prefs.openwith_commands.get(i).is_some_and(|c| !c.1.trim().is_empty()),
             _ => true,
         }
     }
@@ -356,27 +441,10 @@ impl App {
             Act::PreviousPage => self.previous_page(),
             Act::FirstPage => self.first_page(),
             Act::LastPage => self.last_page(),
-            Act::ZoomIn => {
-                let mut z = self.manual_zoom * 1.15;
-                if 95.0 < z && z < 105.0 {
-                    z = 100.0;
-                }
-                if z <= 1000.0 {
-                    self.manual_zoom = z;
-                    self.draw_image(false, true);
-                }
-            }
-            Act::ZoomOut => {
-                let mut z = self.manual_zoom / 1.15;
-                if 95.0 < z && z < 105.0 {
-                    z = 100.0;
-                }
-                if z >= 10.0 {
-                    self.manual_zoom = z;
-                    self.draw_image(false, true);
-                }
-            }
+            Act::ZoomIn => self.zoom_by(1.15),
+            Act::ZoomOut => self.zoom_by(1.0 / 1.15),
             Act::ZoomOriginal => {
+                self.zoom_mode = ZOOM_MODE_MANUAL;
                 self.manual_zoom = 100.0;
                 self.draw_image(false, true);
             }
@@ -444,7 +512,7 @@ impl App {
             Act::AddBookmark => self.add_current_to_bookmarks(),
             Act::OpenBookmark(i) => {
                 if let Some(b) = self.bookmarks.bookmarks.get(i).cloned() {
-                    self.open_file(Path::new(&b.path), b.page as i64);
+                    self.open_file_at(Path::new(&b.path), b.page as i64);
                 }
             }
             Act::OpenRecent(i) => {
@@ -463,6 +531,198 @@ impl App {
             | Act::EditBookmarks
             | Act::ClearBookmarks => self.dialogs.open(act, &self.fh),
             Act::Custom(_) => {}
+            Act::ForwardTen => {
+                if self.fh.skip_pages(10) {
+                    self.new_page(false);
+                }
+            }
+            Act::BackTen => {
+                if self.fh.skip_pages(-10) {
+                    self.new_page(false);
+                }
+            }
+            Act::NextArchive | Act::PreviousArchive => {
+                let n = self.fh.next_archive(act == Act::NextArchive, &self.prefs);
+                self.handle_nav(n, false);
+            }
+            Act::NextDirectory | Act::PreviousDirectory => {
+                let n = self.fh.next_directory(act == Act::NextDirectory, &self.prefs);
+                self.handle_nav(n, false);
+            }
+            Act::FitSize => self.set_zoom_mode(ZOOM_MODE_SIZE),
+            Act::SaveAndQuit => {
+                self.prefs.previous_quit_was_quit_and_save = true;
+                self.quit_requested = true;
+            }
+            Act::Refresh => self.refresh_file(),
+            Act::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+            Act::CopyPage => self.copy_page(),
+            Act::SavePage => self.save_page(),
+            Act::DeleteFile => self.ask_delete(),
+            Act::Osd => {
+                self.osd_until = match self.osd_until {
+                    Some(t) if t > Instant::now() => None,
+                    _ => Some(Instant::now() + Duration::from_secs(3)),
+                };
+            }
+            Act::InvertColors => {
+                self.enhancer.invert = !self.enhancer.invert;
+                self.draw_image(false, false);
+            }
+            Act::OpenWith(i) => self.run_command(i),
+            Act::EditCommands => self.dialogs.open_prefs_tab(crate::dialogs::PREFS_TAB_OPENWITH),
+            Act::AutoRotate(m) => {
+                self.prefs.auto_rotate_depending_on_size = m;
+                self.draw_image(false, true);
+            }
+            Act::StatusField(f) => self.prefs.statusbar_fields ^= f,
+        }
+    }
+
+    /// Zoom in or out from the current scale; fit modes switch to manual
+    /// zoom at the scale they were showing.
+    fn zoom_by(&mut self, factor: f64) {
+        if self.zoom_mode != ZOOM_MODE_MANUAL {
+            self.manual_zoom = self.scale_pct.clamp(10.0, 1000.0);
+            self.zoom_mode = ZOOM_MODE_MANUAL;
+        }
+        let mut z = self.manual_zoom * factor;
+        if 95.0 < z && z < 105.0 {
+            z = 100.0;
+        }
+        self.manual_zoom = z.clamp(10.0, 1000.0);
+        self.draw_image(false, true);
+    }
+
+    /// Read the file again from disk (it may have changed).
+    fn refresh_file(&mut self) {
+        let page = self.fh.get_current_page() as i64;
+        if self.fh.archive_type.is_some() {
+            if let Some(p) = self.fh.get_path_to_base() {
+                self.open_file_at(&p, page);
+            }
+        } else if let Some(p) = self.fh.get_real_path() {
+            self.open_file_at(&p, 1);
+        }
+    }
+
+    /// Original bytes and file name of the current page.
+    fn page_data(&self) -> Option<(Vec<u8>, String)> {
+        let cur = self.fh.get_current_page();
+        let bytes = self.fh.page_bytes(cur)?;
+        let name = self.fh.get_page_name(cur).rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+        Some((bytes.to_vec(), name))
+    }
+
+    fn copy_page(&mut self) {
+        let d = self.fh.get_page(self.fh.get_current_page());
+        let (w, h) = d.img.dimensions();
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(d.img.as_raw()) };
+        let ok = self.clipboard.as_mut().map(|c| c.set_image(data).is_ok()).unwrap_or(false);
+        self.set_message(if ok { tr("The page was copied to the clipboard.") } else { tr("The page could not be copied to the clipboard.") });
+    }
+
+    fn save_page(&mut self) {
+        let Some((bytes, name)) = self.page_data() else { return };
+        let mut d = rfd::FileDialog::new().set_title(tr("Save page as")).set_file_name(&name);
+        let dir = Path::new(&self.prefs.path_of_last_saved_in_filechooser);
+        if dir.is_dir() {
+            d = d.set_directory(dir);
+        }
+        let Some(dest) = d.save_file() else { return };
+        match std::fs::write(&dest, bytes) {
+            Ok(_) => {
+                if let Some(p) = dest.parent() {
+                    self.prefs.path_of_last_saved_in_filechooser = p.to_string_lossy().into_owned();
+                }
+                self.set_message(fmt1("Saved %s", &dest.display()));
+            }
+            Err(e) => self.set_message(format!("{}: {}", fmt1("Could not save %s", &dest.display()), e)),
+        }
+    }
+
+    fn ask_delete(&mut self) {
+        let Some(path) = (if self.fh.archive_type.is_some() { self.fh.get_path_to_base() } else { self.fh.get_real_path() }) else { return };
+        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.dialogs.msg = Some(crate::dialogs::Msg::new(
+            "dialog-question",
+            fmt1("Move %s to the trash?", &name),
+            tr("The file will be moved to the trash of the system, where it can be restored."),
+            crate::dialogs::Buttons::YesNo,
+            crate::dialogs::MainMsg::DeleteFile(path),
+        ));
+    }
+
+    /// Move <path> (the open archive or image) to the trash and go on with
+    /// the next one.
+    pub fn delete_file(&mut self, path: &Path) {
+        let archive = self.fh.archive_type.is_some();
+        let next = if archive {
+            match self.fh.next_archive(true, &self.prefs) {
+                Nav::OpenFile(p, _) => Some((p, 1)),
+                _ => match self.fh.next_archive(false, &self.prefs) {
+                    Nav::OpenFile(p, _) => Some((p, 1)),
+                    _ => None,
+                },
+            }
+        } else {
+            let cur = self.fh.get_current_page();
+            let n = self.fh.get_number_of_pages();
+            let other = if cur < n { cur + 1 } else { cur.saturating_sub(1) };
+            match self.fh.get_page_entry(other) {
+                Some(Entry::Disk(p)) if other >= 1 && other != cur => Some((p, 1)),
+                _ => None,
+            }
+        };
+        self.close_file();
+        crate::archive::cleanup();
+        // The extracting thread may still hold the file open for a moment
+        // (Windows does not let open files be moved).
+        let mut result = trash::delete(path);
+        for _ in 0..10 {
+            if result.is_ok() || !path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            result = trash::delete(path);
+        }
+        match result {
+            Ok(_) => {
+                if let Some((p, page)) = next {
+                    self.open_file_at(&p, page);
+                }
+                let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                self.set_message(fmt1("%s was moved to the trash.", &name));
+                self.msg_sticky = self.fh.file_loaded;
+            }
+            Err(e) => {
+                self.open_file_at(path, 1);
+                self.set_message(format!("{}: {}", tr("The file could not be moved to the trash"), e));
+            }
+        }
+    }
+
+    /// Run the "Open with" command <i> on the current page.
+    fn run_command(&mut self, i: usize) {
+        let Some((label, cmd)) = self.prefs.openwith_commands.get(i).cloned() else { return };
+        let archive = if self.fh.archive_type.is_some() { self.fh.get_path_to_base() } else { None };
+        // Pages inside archives are written to a temporary file first.
+        let image = match self.fh.get_page_entry(self.fh.get_current_page()) {
+            Some(Entry::Disk(p)) => Some(p),
+            _ => self.page_data().and_then(|(b, name)| {
+                let dir = std::env::temp_dir().join("comix-openwith");
+                let _ = std::fs::create_dir_all(&dir);
+                let p = dir.join(if name.is_empty() { "page".into() } else { name });
+                std::fs::write(&p, b).ok().map(|_| p)
+            }),
+        };
+        let dir = archive.as_ref().or(image.as_ref()).and_then(|p| p.parent()).map(Path::to_path_buf);
+        match crate::openwith::run(&cmd, image.as_deref(), archive.as_deref(), dir.as_deref()) {
+            Ok(_) => self.set_message(fmt1("Running %s", &label)),
+            Err(e) => self.set_message(format!("{}: {}", fmt1("Could not run %s", &label), e)),
         }
     }
 
@@ -498,12 +758,15 @@ impl App {
         }
         d = d
             .add_filter(tr("All files"), &["*"])
-            .add_filter(tr("All Archives"), &["cbz", "cbr", "cbt", "cb7", "zip", "rar", "tar", "gz", "tgz", "bz2", "tbz", "7z"])
+            .add_filter(tr("All Archives"), crate::archive::ARCHIVE_EXTS)
             .add_filter(tr("All images"), &["jpg", "jpeg", "png", "gif", "tif", "tiff", "webp", "bmp"])
             .add_filter(tr("ZIP archives"), &["cbz", "zip"])
             .add_filter(tr("RAR archives"), &["cbr", "rar"])
-            .add_filter(tr("Tar archives"), &["cbt", "tar", "gz", "tgz", "bz2", "tbz"])
-            .add_filter(tr("7z archives"), &["cb7", "7z"]);
+            .add_filter(tr("Tar archives"), &["cbt", "tar", "gz", "tgz", "bz2", "tbz", "xz", "txz"])
+            .add_filter(tr("7z archives"), &["cb7", "7z"])
+            .add_filter(tr("PDF documents"), &["pdf"])
+            .add_filter(tr("Kindle books"), &["azw3", "mobi"])
+            .add_filter(tr("LHA archives"), &["lha", "lzh"]);
         if let Some(p) = d.pick_file() {
             self.open_file(&p, 1);
         }
@@ -528,8 +791,60 @@ impl App {
         vec![trm("_File"), trm("_Edit"), trm("_View"), trm("_Go"), trm("_Bookmarks"), trm("_Help")]
     }
 
-    fn i(&self, act: Act, label: &str, icon: Option<&'static str>, accel: &str) -> Item {
-        Item::act(act, trm(label), icon, accel, self.sensitive(act))
+    fn i(&self, act: Act, label: &str, icon: Option<&'static str>) -> Item {
+        Item::act(act, trm(label), icon, &self.keymap.accel(act), self.sensitive(act))
+    }
+
+    fn auto_rotate_menu(&self) -> Item {
+        let m = self.prefs.auto_rotate_depending_on_size;
+        let r = |v: u8, label: &str| Item::radio(Act::AutoRotate(v), tr(label), "", m == v, true);
+        Item::Sub {
+            label: tr("Rotate by page size"),
+            icon: None,
+            sensitive: true,
+            items: vec![
+                r(prefs::AUTOROTATE_NEVER, "Never"),
+                Item::Sep,
+                r(prefs::AUTOROTATE_WIDE_90, "Wide pages 90 degrees CW"),
+                r(prefs::AUTOROTATE_WIDE_270, "Wide pages 90 degrees CCW"),
+                r(prefs::AUTOROTATE_TALL_90, "Tall pages 90 degrees CW"),
+                r(prefs::AUTOROTATE_TALL_270, "Tall pages 90 degrees CCW"),
+            ],
+        }
+    }
+
+    fn openwith_menu(&self) -> Item {
+        let mut items: Vec<Item> = self
+            .prefs
+            .openwith_commands
+            .iter()
+            .enumerate()
+            .take(9)
+            .map(|(i, (label, _))| {
+                let label = if label.trim().is_empty() { fmt1("Command %d", &(i + 1)) } else { label.clone() };
+                Item::act(Act::OpenWith(i), label, None, &self.keymap.accel(Act::OpenWith(i)), self.sensitive(Act::OpenWith(i)))
+            })
+            .collect();
+        if !items.is_empty() {
+            items.push(Item::Sep);
+        }
+        items.push(Item::act(Act::EditCommands, tr("Edit commands..."), Some("edit"), "", true));
+        Item::Sub { label: trm("Open _with"), icon: None, items, sensitive: true }
+    }
+
+    /// Fields of the statusbar (right click on it).
+    fn statusbar_items(&self) -> Vec<Item> {
+        let f = self.prefs.statusbar_fields;
+        [
+            (prefs::STATUS_PAGE, "Page number"),
+            (prefs::STATUS_RESOLUTION, "Resolution"),
+            (prefs::STATUS_PATH, "Path"),
+            (prefs::STATUS_FILENAME, "File name"),
+            (prefs::STATUS_FILESIZE, "File size"),
+        ]
+        .into_iter()
+        .map(|(b, l)| Item::check(Act::StatusField(b), tr(l), "", f & b != 0, true))
+        .collect()
     }
 
     fn transform_menu(&self) -> Item {
@@ -538,14 +853,16 @@ impl App {
             icon: Some("comix-transform"),
             sensitive: true,
             items: vec![
-                self.i(Act::Rotate90, "_Rotate 90 degrees CW", Some("comix-rotate-90"), "R"),
-                self.i(Act::Rotate270, "Rotat_e 90 degrees CCW", Some("comix-rotate-270"), "Shift+R"),
-                self.i(Act::Rotate180, "Rotate 180 de_grees", Some("comix-rotate-180"), ""),
+                self.i(Act::Rotate90, "_Rotate 90 degrees CW", Some("comix-rotate-90")),
+                self.i(Act::Rotate270, "Rotat_e 90 degrees CCW", Some("comix-rotate-270")),
+                self.i(Act::Rotate180, "Rotate 180 de_grees", Some("comix-rotate-180")),
                 Item::Sep,
-                self.i(Act::FlipHoriz, "Fli_p horizontally", Some("comix-flip-horizontal"), ""),
-                self.i(Act::FlipVert, "Flip _vertically", Some("comix-flip-vertical"), ""),
+                self.i(Act::FlipHoriz, "Fli_p horizontally", Some("comix-flip-horizontal")),
+                self.i(Act::FlipVert, "Flip _vertically", Some("comix-flip-vertical")),
                 Item::Sep,
-                Item::check(Act::KeepTransformation, trm("_Keep transformation"), "K", self.prefs.keep_transformation, true),
+                self.auto_rotate_menu(),
+                Item::Sep,
+                Item::check(Act::KeepTransformation, trm("_Keep transformation"), &self.keymap.accel(Act::KeepTransformation), self.prefs.keep_transformation, true),
             ],
         }
     }
@@ -557,23 +874,24 @@ impl App {
             icon: None,
             sensitive: true,
             items: vec![
-                Item::check(Act::Menubar, trm("_Menubar"), "", self.prefs.show_menubar, s),
-                Item::check(Act::Toolbar, trm("_Toolbar"), "", self.prefs.show_toolbar, s),
-                Item::check(Act::Statusbar, trm("St_atusbar"), "", self.prefs.show_statusbar, s),
-                Item::check(Act::Scrollbar, trm("S_crollbars"), "", self.prefs.show_scrollbar, s),
-                Item::check(Act::Thumbnails, trm("Th_umbnails"), "F9", self.prefs.show_thumbnails, s),
+                Item::check(Act::Menubar, trm("_Menubar"), &self.keymap.accel(Act::Menubar), self.prefs.show_menubar, s),
+                Item::check(Act::Toolbar, trm("_Toolbar"), &self.keymap.accel(Act::Toolbar), self.prefs.show_toolbar, s),
+                Item::check(Act::Statusbar, trm("St_atusbar"), &self.keymap.accel(Act::Statusbar), self.prefs.show_statusbar, s),
+                Item::check(Act::Scrollbar, trm("S_crollbars"), &self.keymap.accel(Act::Scrollbar), self.prefs.show_scrollbar, s),
+                Item::check(Act::Thumbnails, trm("Th_umbnails"), &self.keymap.accel(Act::Thumbnails), self.prefs.show_thumbnails, s),
                 Item::Sep,
-                Item::check(Act::HideAll, trm("H_ide all"), "I", self.prefs.hide_all, true),
+                Item::check(Act::HideAll, trm("H_ide all"), &self.keymap.accel(Act::HideAll), self.prefs.hide_all, true),
             ],
         }
     }
 
     fn zoom_radios(&self) -> Vec<Item> {
         vec![
-            Item::radio(Act::BestFit, trm("_Best fit mode"), "B", self.zoom_mode == ZOOM_MODE_BEST, true),
-            Item::radio(Act::FitWidth, trm("Fit _width mode"), "W", self.zoom_mode == ZOOM_MODE_WIDTH, true),
-            Item::radio(Act::FitHeight, trm("Fit _height mode"), "H", self.zoom_mode == ZOOM_MODE_HEIGHT, true),
-            Item::radio(Act::FitManual, trm("M_anual zoom mode"), "A", self.zoom_mode == ZOOM_MODE_MANUAL, true),
+            Item::radio(Act::BestFit, trm("_Best fit mode"), &self.keymap.accel(Act::BestFit), self.zoom_mode == ZOOM_MODE_BEST, true),
+            Item::radio(Act::FitWidth, trm("Fit _width mode"), &self.keymap.accel(Act::FitWidth), self.zoom_mode == ZOOM_MODE_WIDTH, true),
+            Item::radio(Act::FitHeight, trm("Fit _height mode"), &self.keymap.accel(Act::FitHeight), self.zoom_mode == ZOOM_MODE_HEIGHT, true),
+            Item::radio(Act::FitSize, trm("Fit to _size mode"), &self.keymap.accel(Act::FitSize), self.zoom_mode == ZOOM_MODE_SIZE, true),
+            Item::radio(Act::FitManual, trm("M_anual zoom mode"), &self.keymap.accel(Act::FitManual), self.zoom_mode == ZOOM_MODE_MANUAL, true),
         ]
     }
 
@@ -596,37 +914,47 @@ impl App {
                 }
                 recent.push(Item::act(Act::ClearRecent, tr("Clear recent files"), Some("clear"), "", !self.recent.files.is_empty()));
                 vec![
-                    self.i(Act::Open, "_Open...", Some("open"), "Ctrl+O"),
-                    self.i(Act::Library, "_Library...", Some("comix-library"), "Ctrl+L"),
+                    self.i(Act::Open, "_Open...", Some("open")),
+                    self.i(Act::Library, "_Library...", Some("comix-library")),
+                    self.i(Act::Refresh, "Re_fresh", Some("refresh")),
                     Item::Sep,
-                    self.i(Act::EditArchive, "_Edit archive...", Some("edit"), ""),
+                    self.i(Act::SavePage, "_Save page as...", Some("save-as")),
+                    self.i(Act::EditArchive, "_Edit archive...", Some("edit")),
+                    self.openwith_menu(),
+                    self.i(Act::DeleteFile, "Move to _trash...", Some("delete")),
                     Item::Sep,
-                    self.i(Act::Properties, "_Properties", Some("properties"), "Alt+Return"),
-                    self.i(Act::Comments, "_View comments...", Some("comix-comments"), "C"),
+                    self.i(Act::Properties, "_Properties", Some("properties")),
+                    self.i(Act::Comments, "_View comments...", Some("comix-comments")),
                     Item::Sep,
                     Item::Sub { label: trm("Open _recent"), icon: None, items: recent, sensitive: true },
                     Item::Sep,
-                    self.i(Act::Close, "_Close", Some("stop"), "Ctrl+W"),
-                    self.i(Act::Quit, "_Quit", Some("quit"), "Ctrl+Q"),
+                    self.i(Act::Minimize, "Mi_nimize", None),
+                    self.i(Act::Close, "_Close", Some("stop")),
+                    self.i(Act::SaveAndQuit, "_Save and quit", None),
+                    self.i(Act::Quit, "_Quit", Some("quit")),
                 ]
             }
             1 => vec![
-                self.i(Act::ThumbnailMaintenance, "_Thumbnail maintenance...", Some("comix-thumbnails"), ""),
-                self.i(Act::Preferences, "Pr_eferences", Some("preferences"), ""),
+                self.i(Act::CopyPage, "_Copy page", Some("copy")),
+                Item::Sep,
+                self.i(Act::ThumbnailMaintenance, "_Thumbnail maintenance...", Some("comix-thumbnails")),
+                self.i(Act::Preferences, "Pr_eferences", Some("preferences")),
             ],
             2 => {
                 let mut v = vec![
-                    Item::check(Act::Fullscreen, trm("_Fullscreen"), "F", self.is_fullscreen, true),
-                    Item::check(Act::DoublePage, trm("_Double page mode"), "D", self.is_double_page, true),
-                    Item::check(Act::MangaMode, trm("_Manga mode"), "M", self.is_manga_mode, true),
+                    Item::check(Act::Fullscreen, trm("_Fullscreen"), &self.keymap.accel(Act::Fullscreen), self.is_fullscreen, true),
+                    Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, true),
+                    Item::check(Act::MangaMode, trm("_Manga mode"), &self.keymap.accel(Act::MangaMode), self.is_manga_mode, true),
                     Item::Sep,
                 ];
                 v.extend(self.zoom_radios());
                 v.extend([
                     Item::Sep,
-                    self.i(Act::EnhanceImage, "_Enhance image...", Some("comix-enhance-image"), "E"),
+                    self.i(Act::EnhanceImage, "_Enhance image...", Some("comix-enhance-image")),
+                    Item::check(Act::InvertColors, trm("_Invert colours"), &self.keymap.accel(Act::InvertColors), self.enhancer.invert, true),
                     Item::Sep,
-                    Item::check(Act::Lens, trm("Magnifying _glass"), "G", self.lens_active, true),
+                    Item::check(Act::Lens, trm("Magnifying _glass"), &self.keymap.accel(Act::Lens), self.lens_active, true),
+                    self.i(Act::Osd, "Show page information", None),
                     Item::Sep,
                     self.transform_menu(),
                     Item::Sub {
@@ -634,9 +962,9 @@ impl App {
                         icon: Some("comix-zoom"),
                         sensitive: true,
                         items: vec![
-                            self.i(Act::ZoomIn, "_Zoom in", None, "+"),
-                            self.i(Act::ZoomOut, "Zoom _out", None, "-"),
-                            self.i(Act::ZoomOriginal, "O_riginal size", None, "Ctrl+0"),
+                            self.i(Act::ZoomIn, "_Zoom in", None),
+                            self.i(Act::ZoomOut, "Zoom _out", None),
+                            self.i(Act::ZoomOriginal, "O_riginal size", None),
                         ],
                     },
                     Item::Sep,
@@ -645,24 +973,32 @@ impl App {
                 v
             }
             3 => vec![
-                self.i(Act::NextPage, "_Next page", Some("go-next"), "Page Down"),
-                self.i(Act::PreviousPage, "_Previous page", Some("go-previous"), "Page Up"),
-                self.i(Act::FirstPage, "_First page", Some("go-first"), "Home"),
-                self.i(Act::LastPage, "_Last page", Some("go-last"), "End"),
+                self.i(Act::NextPage, "_Next page", Some("go-next")),
+                self.i(Act::PreviousPage, "_Previous page", Some("go-previous")),
+                self.i(Act::FirstPage, "_First page", Some("go-first")),
+                self.i(Act::LastPage, "_Last page", Some("go-last")),
+                Item::Sep,
+                self.i(Act::ForwardTen, "Forward ten pages", None),
+                self.i(Act::BackTen, "Back ten pages", None),
+                Item::Sep,
+                self.i(Act::NextArchive, "Next archive", None),
+                self.i(Act::PreviousArchive, "Previous archive", None),
+                self.i(Act::NextDirectory, "Next directory", None),
+                self.i(Act::PreviousDirectory, "Previous directory", None),
                 Item::Sep,
                 Item::Action {
                     act: Act::Slideshow,
                     label: trm("Run _slideshow"),
                     icon: Some("play"),
-                    accel: "Ctrl+S".into(),
+                    accel: self.keymap.accel(Act::Slideshow),
                     sensitive: self.sensitive(Act::Slideshow),
                     kind: menu::Kind::Check(self.slideshow_running),
                 },
             ],
             4 => {
                 let mut v = vec![
-                    self.i(Act::AddBookmark, "_Add bookmark", Some("comix-add-bookmark"), "Ctrl+D"),
-                    self.i(Act::EditBookmarks, "_Edit bookmarks...", None, "Ctrl+B"),
+                    self.i(Act::AddBookmark, "_Add bookmark", Some("comix-add-bookmark")),
+                    self.i(Act::EditBookmarks, "_Edit bookmarks...", None),
                 ];
                 if !self.bookmarks.bookmarks.is_empty() {
                     v.push(Item::Sep);
@@ -673,27 +1009,30 @@ impl App {
                     }
                 }
                 v.push(Item::Sep);
-                v.push(self.i(Act::ClearBookmarks, "_Clear bookmarks...", Some("clear"), ""));
+                v.push(self.i(Act::ClearBookmarks, "_Clear bookmarks...", Some("clear")));
                 v
             }
-            _ => vec![self.i(Act::About, "_About", Some("about"), "")],
+            _ => vec![self.i(Act::About, "_About", Some("about"))],
         }
     }
 
     fn popup_items(&self) -> Vec<Item> {
         let mut v = vec![
-            self.i(Act::NextPage, "_Next page", Some("go-next"), "Page Down"),
-            self.i(Act::PreviousPage, "_Previous page", Some("go-previous"), "Page Up"),
+            self.i(Act::NextPage, "_Next page", Some("go-next")),
+            self.i(Act::PreviousPage, "_Previous page", Some("go-previous")),
             Item::Sep,
-            Item::check(Act::Fullscreen, trm("_Fullscreen"), "F", self.is_fullscreen, true),
-            Item::check(Act::DoublePage, trm("_Double page mode"), "D", self.is_double_page, true),
-            Item::check(Act::MangaMode, trm("_Manga mode"), "M", self.is_manga_mode, true),
+            Item::check(Act::Fullscreen, trm("_Fullscreen"), &self.keymap.accel(Act::Fullscreen), self.is_fullscreen, true),
+            Item::check(Act::DoublePage, trm("_Double page mode"), &self.keymap.accel(Act::DoublePage), self.is_double_page, true),
+            Item::check(Act::MangaMode, trm("_Manga mode"), &self.keymap.accel(Act::MangaMode), self.is_manga_mode, true),
             Item::Sep,
         ];
         v.extend(self.zoom_radios());
         v.push(Item::Sep);
         v.push(self.transform_menu());
         v.push(self.toolbars_menu());
+        v.push(Item::Sep);
+        v.push(self.i(Act::CopyPage, "_Copy page", Some("copy")));
+        v.push(self.openwith_menu());
         v
     }
 
@@ -715,44 +1054,8 @@ impl App {
                 .collect()
         });
         for (key, m) in events {
-            let ctrl = m.command;
             let shift = m.shift;
-            let alt = m.alt;
-            let act = match key {
-                Key::PageDown => Some(Act::NextPage),
-                Key::PageUp | Key::Backspace => Some(Act::PreviousPage),
-                Key::Home => Some(Act::FirstPage),
-                Key::End => Some(Act::LastPage),
-                Key::Plus | Key::Equals => Some(Act::ZoomIn),
-                Key::Minus => Some(Act::ZoomOut),
-                Key::Num0 if ctrl => Some(Act::ZoomOriginal),
-                Key::W if ctrl => Some(Act::Close),
-                Key::Q if ctrl => Some(Act::Quit),
-                Key::O if ctrl => Some(Act::Open),
-                Key::L if ctrl => Some(Act::Library),
-                Key::S if ctrl => Some(Act::Slideshow),
-                Key::D if ctrl => Some(Act::AddBookmark),
-                Key::B if ctrl => Some(Act::EditBookmarks),
-                Key::Enter if alt => Some(Act::Properties),
-                Key::R if shift && !ctrl => Some(Act::Rotate270),
-                Key::R if !ctrl => Some(Act::Rotate90),
-                Key::F if !ctrl => Some(Act::Fullscreen),
-                Key::F11 => Some(Act::Fullscreen),
-                Key::D if !ctrl => Some(Act::DoublePage),
-                Key::M if !ctrl => Some(Act::MangaMode),
-                Key::K if !ctrl => Some(Act::KeepTransformation),
-                Key::G if !ctrl => Some(Act::Lens),
-                Key::I if !ctrl => Some(Act::HideAll),
-                Key::C if !ctrl => Some(Act::Comments),
-                Key::E if !ctrl => Some(Act::EnhanceImage),
-                Key::B if !ctrl => Some(Act::BestFit),
-                Key::W if !ctrl => Some(Act::FitWidth),
-                Key::H if !ctrl => Some(Act::FitHeight),
-                Key::A if !ctrl => Some(Act::FitManual),
-                Key::F9 => Some(Act::Thumbnails),
-                _ => None,
-            };
-            if let Some(a) = act {
+            if let Some(a) = self.keymap.lookup(key, m) {
                 self.activate(ctx, a);
                 continue;
             }
@@ -761,6 +1064,8 @@ impl App {
                 Key::Escape => {
                     if self.is_fullscreen {
                         self.set_fullscreen(ctx, false);
+                    } else if self.prefs.escape_quits {
+                        self.quit_requested = true;
                     }
                 }
                 Key::ArrowDown => {
@@ -881,9 +1186,14 @@ impl App {
     // Scrolling (in physical pixels, like the GTK adjustments)
     // ------------------------------------------------------------------
 
+    /// Space between the two pages in double page mode (pixels).
+    fn gap(&self) -> f32 {
+        self.prefs.space_between_two_pages.min(200) as f32
+    }
+
     fn box_size(&self) -> Vec2 {
         if self.right_tex.is_some() {
-            vec2(self.left_size.x + 2.0 + self.right_size.x, self.left_size.y.max(self.right_size.y))
+            vec2(self.left_size.x + self.gap() + self.right_size.x, self.left_size.y.max(self.right_size.y))
         } else {
             self.left_size
         }
@@ -909,8 +1219,8 @@ impl App {
             bound = bound.map(|b| if b == HBound::First { HBound::Second } else { HBound::First });
         }
         match bound {
-            Some(HBound::First) => hu = (hu - self.right_size.x - 2.0).max(0.0),
-            Some(HBound::Second) => hl = self.left_size.x + 2.0,
+            Some(HBound::First) => hu = (hu - self.right_size.x - self.gap()).max(0.0),
+            Some(HBound::Second) => hl = self.left_size.x + self.gap(),
             None => {}
         }
         let nh = (oh + x).max(hl).min(hu);
@@ -966,7 +1276,7 @@ impl App {
             Some(Fixed::EndFirst) => {
                 nh = if dd { self.left_size.x - self.last_area_px.x } else { hu };
             }
-            Some(Fixed::StartSecond) => nh = self.left_size.x + 2.0,
+            Some(Fixed::StartSecond) => nh = self.left_size.x + self.gap(),
             _ => {}
         }
         self.hval = nh.max(0.0).min(hu);
@@ -998,6 +1308,17 @@ impl App {
         let mut sw: i64 = if self.zoom_mode == ZOOM_MODE_HEIGHT { -1 } else { aw };
         let mut sh: i64 = if self.zoom_mode == ZOOM_MODE_WIDTH { -1 } else { ah };
         let mut scale_up = self.prefs.stretch;
+        if self.zoom_mode == ZOOM_MODE_SIZE {
+            // Fit to a fixed size: a width if one is given, else a height.
+            if self.prefs.fit_to_size_width > 0 {
+                (sw, sh) = (self.prefs.fit_to_size_width as i64, -1);
+            } else {
+                (sw, sh) = (-1, self.prefs.fit_to_size_height.max(1) as i64);
+            }
+            sw = sw.min(max_side);
+            sh = sh.min(max_side);
+            scale_up = true;
+        }
         self.is_virtual_double_page = self.fh.get_virtual_double_page(self.is_double_page, &self.prefs);
         let checkered = self.prefs.checkered_bg_for_transparent_images;
         let rot_of = |d: &imageops::Decoded, p: &Prefs| {
@@ -1005,7 +1326,19 @@ impl App {
             if p.auto_rotate_from_exif {
                 r = (r + d.implied_rotation) % 360;
             }
-            r
+            // Rotation depending on the page size (MComix).
+            let (mut w, mut h) = d.img.dimensions();
+            if r == 90 || r == 270 {
+                std::mem::swap(&mut w, &mut h);
+            }
+            let extra = match p.auto_rotate_depending_on_size {
+                prefs::AUTOROTATE_WIDE_90 if w > h => 90,
+                prefs::AUTOROTATE_WIDE_270 if w > h => 270,
+                prefs::AUTOROTATE_TALL_90 if h > w => 90,
+                prefs::AUTOROTATE_TALL_270 if h > w => 270,
+                _ => 0,
+            };
+            (r + extra) % 360
         };
         let finish = |mut img: RgbaImage, p: &Prefs, e: &Enhance, alpha: bool| {
             if p.horizontal_flip {
@@ -1020,6 +1353,12 @@ impl App {
             img
         };
         let cur = self.fh.get_current_page();
+        // Animated pages: the frame for the time since the page was shown.
+        let elapsed = self.anim.map(|a| a.0.elapsed().as_millis() as u64).unwrap_or(0);
+        let animate = self.prefs.animation;
+        let frame_of = |d: &imageops::Decoded| if animate { d.frame_at(elapsed) } else { 0 };
+        let animated;
+        let shown_frame;
         if self.displayed_double() {
             let mut l = self.fh.get_page(cur);
             let mut r = self.fh.get_page(cur + 1);
@@ -1030,23 +1369,32 @@ impl App {
             let rrot = rot_of(&r, &self.prefs);
             let ldim = (l.img.width(), l.img.height());
             let rdim = (r.img.width(), r.img.height());
+            let gap = self.gap() as i64;
             if self.zoom_mode == ZOOM_MODE_MANUAL {
                 let rd = |d: (u32, u32), rot: u32| if rot == 90 || rot == 270 { (d.1, d.0) } else { d };
                 let (lw, lh) = rd(ldim, lrot);
                 let (rw, rh) = rd(rdim, rrot);
-                sw = (self.manual_zoom * (lw + rw) as f64 / 100.0) as i64;
+                sw = (self.manual_zoom * (lw + rw) as f64 / 100.0) as i64 + gap;
                 sh = (self.manual_zoom * lh.max(rh) as f64 / 100.0) as i64;
                 sw = sw.min(max_side * 2);
                 sh = sh.min(max_side);
                 scale_up = true;
+            } else if self.zoom_mode == ZOOM_MODE_SIZE && sw > 0 {
+                // The fixed width is for each page.
+                sw = sw * 2 + gap;
             }
-            let (b1, b2) = imageops::fit_2_boxes(ldim, rdim, sw, sh, lrot, rrot);
+            let (b1, b2) = imageops::fit_2_boxes(ldim, rdim, sw, sh, lrot, rrot, gap);
             let s1 = imageops::fit_in_rectangle_size(ldim.0, ldim.1, b1.0, b1.1, scale_up, lrot);
             let s2 = imageops::fit_in_rectangle_size(rdim.0, rdim.1, b2.0, b2.1, scale_up, rrot);
-            let li = finish(imageops::scale_for_display(&l, s1.0, s1.1, lrot, checkered), &self.prefs, &self.enhancer, l.has_alpha);
-            let ri = finish(imageops::scale_for_display(&r, s2.0, s2.1, rrot, checkered), &self.prefs, &self.enhancer, r.has_alpha);
-            let lp = 100.0 * s1.0 as f64 / ldim.0.max(1) as f64;
-            let rp = 100.0 * s2.0 as f64 / rdim.0.max(1) as f64;
+            let (lf, rf) = (frame_of(&l), frame_of(&r));
+            animated = l.frames.len() > 1 || r.frames.len() > 1;
+            shown_frame = lf * 1000 + rf;
+            let li = finish(imageops::scale_for_display(l.frame(lf), l.has_alpha, s1.0, s1.1, lrot, checkered), &self.prefs, &self.enhancer, l.has_alpha);
+            let ri = finish(imageops::scale_for_display(r.frame(rf), r.has_alpha, s2.0, s2.1, rrot, checkered), &self.prefs, &self.enhancer, r.has_alpha);
+            let rotated_w = |d: (u32, u32), rot: u32| if rot == 90 || rot == 270 { d.1 } else { d.0 };
+            let lp = 100.0 * li.width() as f64 / rotated_w(ldim, lrot).max(1) as f64;
+            let rp = 100.0 * ri.width() as f64 / rotated_w(rdim, rrot).max(1) as f64;
+            self.scale_pct = lp;
             self.page_info = format!("{},{} / {}", cur, cur + 1, self.fh.get_number_of_pages());
             self.resolution = format!("{}x{} ({:.1}%), {}x{} ({:.1}%)", ldim.0, ldim.1, lp, rdim.0, rdim.1, rp);
             self.left_size = vec2(li.width() as f32, li.height() as f32);
@@ -1069,8 +1417,12 @@ impl App {
                 scale_up = true;
             }
             let s = imageops::fit_in_rectangle_size(ux, uy, sw, sh, scale_up, rot);
-            let img = finish(imageops::scale_for_display(&d, s.0, s.1, rot, checkered), &self.prefs, &self.enhancer, d.has_alpha);
+            let f = frame_of(&d);
+            animated = d.frames.len() > 1;
+            shown_frame = f;
+            let img = finish(imageops::scale_for_display(d.frame(f), d.has_alpha, s.0, s.1, rot, checkered), &self.prefs, &self.enhancer, d.has_alpha);
             let pct = 100.0 * s.0 as f64 / ux.max(1) as f64;
+            self.scale_pct = pct;
             self.page_info = format!("{} / {}", cur, self.fh.get_number_of_pages());
             self.resolution = format!("{}x{} ({:.1}%)", ux, uy, pct);
             self.left_size = vec2(img.width() as f32, img.height() as f32);
@@ -1079,11 +1431,52 @@ impl App {
             self.right_tex = None;
             self.left_image = Some(img);
         }
+        self.anim = match (animated && animate, self.anim) {
+            (false, _) => None,
+            (true, Some((start, _))) if self.anim_redraw => Some((start, shown_frame)),
+            (true, _) => Some((Instant::now(), shown_frame)),
+        };
+        if self.anim_redraw {
+            // Only the frame changed: keep the rest as it was.
+            self.anim_redraw = false;
+            return;
+        }
         self.refresh_bg();
         self.status_filename = self.fh.get_pretty_current_filename();
-        self.status_message = None;
+        self.status_path = self.fh.get_path_to_base().map(|p| p.display().to_string()).unwrap_or_default();
+        self.status_size = match self.fh.get_page_entry(cur) {
+            Some(Entry::Disk(p)) => std::fs::metadata(p).map(|m| format_size(m.len())).unwrap_or_default(),
+            _ => self.fh.page_bytes(cur).map(|b| format_size(b.len() as u64)).unwrap_or_default(),
+        };
+        if !std::mem::take(&mut self.msg_sticky) {
+            self.status_message = None;
+        }
         self.lens_key = None;
         self.dialogs.histogram_dirty = true;
+    }
+
+    /// Re-render when an animated page reaches its next frame.
+    fn animation_tick(&mut self, ctx: &Context) {
+        let Some((start, shown)) = self.anim else { return };
+        if !self.fh.file_loaded || !self.prefs.animation {
+            return;
+        }
+        let ms = start.elapsed().as_millis() as u64;
+        let cur = self.fh.get_current_page();
+        let want = if self.displayed_double() {
+            let (mut l, mut r) = (self.fh.get_page(cur), self.fh.get_page(cur + 1));
+            if self.is_manga_mode {
+                std::mem::swap(&mut l, &mut r);
+            }
+            l.frame_at(ms) * 1000 + r.frame_at(ms)
+        } else {
+            self.fh.get_page(cur).frame_at(ms)
+        };
+        if want != shown && self.redraw.is_none() {
+            self.anim_redraw = true;
+            self.redraw = Some((false, false));
+        }
+        ctx.request_repaint_after(Duration::from_millis(15));
     }
 
     // ------------------------------------------------------------------
@@ -1136,7 +1529,7 @@ impl App {
                     e => source.bytes(e).and_then(|b| imageops::decode(&b)).map(|d| imageops::make_thumbnail(&d, size, size, 0)),
                 };
                 let thumb = thumb.unwrap_or_else(|| crate::filehandler::missing_image().img);
-                let d = imageops::Decoded { has_alpha: false, implied_rotation: 0, format_name: String::new(), img: thumb };
+                let d = imageops::Decoded::still(thumb);
                 let (tw, th) = imageops::fit_in_rectangle_size(d.img.width(), d.img.height(), size as i64, size as i64, false, 0);
                 let mut t = if (tw, th) != d.img.dimensions() { imageops::resize(&d.img, tw, th) } else { d.img };
                 if numbers {
@@ -1270,7 +1663,7 @@ impl App {
         let pad_x = if left {
             ((area.x - other_w - image_size.x) / 2.0).floor().max(0.0)
         } else {
-            ((area.x - other_w - image_size.x) / 2.0).floor().max(0.0) + other_w + 2.0
+            ((area.x - other_w - image_size.x) / 2.0).floor().max(0.0) + other_w + self.gap()
         };
         let pad_y = ((area.y - image_size.y) / 2.0).floor().max(0.0);
         let (mut x, mut y) = ((x - pad_x) as f64, (y - pad_y) as f64);
@@ -1484,13 +1877,35 @@ impl App {
         clicked
     }
 
-    fn draw_statusbar(&self, ui: &mut Ui, rect: Rect) {
+    /// The statusbar fields chosen in the preferences, in order.
+    fn status_fields(&self) -> Vec<&str> {
+        let f = self.prefs.statusbar_fields;
+        [
+            (prefs::STATUS_PAGE, self.page_info.as_str()),
+            (prefs::STATUS_RESOLUTION, self.resolution.as_str()),
+            (prefs::STATUS_PATH, self.status_path.as_str()),
+            (prefs::STATUS_FILENAME, self.status_filename.as_str()),
+            (prefs::STATUS_FILESIZE, self.status_size.as_str()),
+        ]
+        .into_iter()
+        .filter(|(b, s)| f & b != 0 && !s.is_empty())
+        .map(|(_, s)| s)
+        .collect()
+    }
+
+    fn draw_statusbar(&mut self, ui: &mut Ui, rect: Rect) {
+        // Right click chooses the fields.
+        let resp = ui.interact(rect, Id::unique("statusbar"), Sense::click());
+        if resp.secondary_clicked() {
+            self.status_popup = resp.interact_pointer_pos();
+            self.popup_state = PopupState::default();
+        }
         let p = ui.painter();
         gtk::fill(p, rect, BG);
         gtk::hline(p, rect.left(), rect.right(), rect.top(), Color32::WHITE);
         let text = match &self.status_message {
             Some(m) => format!(" {}", m),
-            None if self.fh.file_loaded => format!(" {}      |      {}      |      {}", self.page_info, self.resolution, self.status_filename),
+            None if self.fh.file_loaded => format!(" {}", self.status_fields().join("      |      ")),
             None => String::new(),
         };
         let clip = p.with_clip_rect(rect.shrink2(vec2(2.0, 0.0)));
@@ -1540,7 +1955,7 @@ impl App {
             p.image(t.id(), r, uv, Color32::WHITE);
         }
         if let Some(t) = &self.right_tex {
-            let off = origin_px + vec2(self.left_size.x + 2.0, 0.0);
+            let off = origin_px + vec2(self.left_size.x + self.gap(), 0.0);
             let r = Rect::from_min_size(base + to_pt(off.round()), to_pt(self.right_size));
             p.image(t.id(), r, uv, Color32::WHITE);
         }
@@ -1595,8 +2010,22 @@ impl App {
             }
             if resp.hovered() {
                 let steps = wheel_steps(&ctx);
-                self.wheel(steps, middle_down);
+                let ctrl = ctx.input(|i| i.modifiers.command || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.command)));
+                if ctrl {
+                    // Ctrl+wheel zooms (from any zoom mode).
+                    if steps.y != 0.0 && self.fh.file_loaded {
+                        self.zoom_by(1.15f64.powf(steps.y as f64));
+                    }
+                } else {
+                    self.wheel(steps, middle_down);
+                }
             }
+        }
+        if self.osd_until.is_some_and(|t| t > Instant::now()) && self.fh.file_loaded {
+            self.draw_osd(&ctx, area);
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self.osd_until.is_some() {
+            self.osd_until = None;
         }
         // Lens
         if self.lens_active && self.fh.file_loaded {
@@ -1623,6 +2052,35 @@ impl App {
             ctx.set_cursor_icon(CursorIcon::None);
         }
         self.dialogs.main_area_rect = Some(area);
+    }
+
+    /// The page information box (Tab), in the style of the info boxes of
+    /// the library and the properties.
+    fn draw_osd(&self, ctx: &Context, area: Rect) {
+        let mut lines = vec![self.fh.get_pretty_current_filename()];
+        lines.push(format!("{} {}", tr("Page"), self.page_info));
+        lines.push(self.resolution.clone());
+        if !self.status_size.is_empty() {
+            lines.push(self.status_size.clone());
+        }
+        let font = gtk::font();
+        let bold = gtk::font_bold();
+        let w = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| ctx.fonts_mut(|f| f.layout_no_wrap(l.clone(), if i == 0 { bold.clone() } else { font.clone() }, FG).size().x))
+            .fold(0.0, f32::max)
+            .min(area.width() - 40.0);
+        let h = lines.len() as f32 * 19.0 + 18.0;
+        let r = Rect::from_min_size(pos2(area.left() + 12.0, area.bottom() - h - 12.0), vec2(w + 24.0, h));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("osd")));
+        p.rect_filled(r, CornerRadius::ZERO, gtk::INFO_BORDER);
+        p.rect_filled(r.shrink(1.0), CornerRadius::ZERO, gtk::INFO_BG);
+        let clip = p.with_clip_rect(r.shrink(6.0));
+        for (i, l) in lines.iter().enumerate() {
+            let f = if i == 0 { bold.clone() } else { font.clone() };
+            clip.text(pos2(r.left() + 12.0, r.top() + 9.0 + i as f32 * 19.0), Align2::LEFT_TOP, l, f, FG);
+        }
     }
 
     fn wheel(&mut self, steps: Vec2, middle_down: bool) {
@@ -1655,7 +2113,7 @@ impl App {
         if !self.started {
             self.started = true;
             if let Some((p, page)) = self.pending_open.take() {
-                self.open_file(&p, page);
+                if page == 1 { self.open_file(&p, 1) } else { self.open_file_at(&p, page) }
             }
             if self.show_library_on_start {
                 self.open_library();
@@ -1677,6 +2135,7 @@ impl App {
         if self.is_fullscreen {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.animation_tick(ctx);
         // Slideshow
         if self.slideshow_running {
             if !self.fh.file_loaded {
@@ -1710,7 +2169,8 @@ impl App {
 
     /// Save state on exit (terminate_program).
     pub fn terminate(&mut self) {
-        if self.prefs.auto_load_last_file && self.fh.file_loaded {
+        self.remember_page();
+        if (self.prefs.auto_load_last_file || self.prefs.previous_quit_was_quit_and_save) && self.fh.file_loaded {
             self.prefs.path_to_last_file = self.fh.get_real_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             self.prefs.page_of_last_file = self.fh.get_current_page();
         } else {
@@ -1772,8 +2232,8 @@ impl App {
         let mut right = full.right();
         let (mut vs, mut hs) = (None, None);
         if !hidden && self.prefs.show_scrollbar {
-            let want_v = self.zoom_mode == ZOOM_MODE_WIDTH || self.zoom_mode == ZOOM_MODE_MANUAL;
-            let want_h = self.zoom_mode == ZOOM_MODE_HEIGHT || self.zoom_mode == ZOOM_MODE_MANUAL;
+            let want_v = self.zoom_mode == ZOOM_MODE_WIDTH || self.zoom_mode == ZOOM_MODE_MANUAL || self.zoom_mode == ZOOM_MODE_SIZE;
+            let want_h = self.zoom_mode == ZOOM_MODE_HEIGHT || self.zoom_mode == ZOOM_MODE_MANUAL || self.zoom_mode == ZOOM_MODE_SIZE;
             if want_h {
                 hs = Some(Rect::from_min_max(pos2(left, bottom - gtk::SCROLLBAR_W), pos2(right - if want_v { gtk::SCROLLBAR_W } else { 0.0 }, bottom)));
                 bottom -= gtk::SCROLLBAR_W;
@@ -1810,6 +2270,19 @@ impl App {
             }
             if menubar_rect.is_none() && matches!(m, OpenMenu::Bar(_)) {
                 self.open_menu = None;
+            }
+        } else if let Some(pos) = self.status_popup {
+            let items = self.statusbar_items();
+            let mut st = std::mem::take(&mut self.popup_state);
+            let res = menu::show_popup(&ctx, Id::unique("status-menu"), pos, &items, &self.icons, &mut st, None);
+            self.popup_state = st;
+            match res {
+                MenuResult::Act(a) => {
+                    self.status_popup = None;
+                    self.activate(&ctx, a);
+                }
+                MenuResult::Close => self.status_popup = None,
+                MenuResult::None => {}
             }
         }
 
@@ -1880,6 +2353,11 @@ pub fn wheel_steps(ctx: &Context) -> Vec2 {
     }
     ctx.data_mut(|d| d.insert_temp(acc_id, acc));
     steps
+}
+
+/// Size as shown in the statusbar.
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1024 * 1024 { format!("{:.1} KiB", bytes as f64 / 1024.0) } else { format_mib(bytes) }
 }
 
 pub fn format_mib(bytes: u64) -> String {

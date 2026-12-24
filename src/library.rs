@@ -11,6 +11,14 @@ use crate::thumbnail;
 
 pub const COLLECTION_ALL: i64 = -1;
 
+/// Books kept in the "Recent" collection.
+pub const RECENT_MAX: i64 = 50;
+
+/// Name of the collection of recently read books.
+pub fn recent_name() -> String {
+    tr("Recent")
+}
+
 pub fn db_path() -> PathBuf {
     crate::prefs::data_dir().join("library.db")
 }
@@ -34,7 +42,17 @@ impl LibraryBackend {
 
     pub fn open_at(path: &Path) -> rusqlite::Result<Self> {
         let con = Connection::open(path)?;
+        // The viewer adds books from another thread ("Recent").
+        con.busy_timeout(std::time::Duration::from_secs(5))?;
         let me = LibraryBackend { con };
+        if !me.table_exists("Watchlist")? {
+            me.con.execute(
+                "create table watchlist (
+                    path text primary key,
+                    recursive integer not null default 1)",
+                [],
+            )?;
+        }
         if !me.table_exists("Book")? {
             me.con.execute(
                 "create table book (
@@ -85,19 +103,106 @@ impl LibraryBackend {
     /// All books in <collection> (None = all books), optionally filtered by
     /// a case-insensitive substring of the path.
     pub fn get_books_in_collection(&self, collection: Option<i64>, filter: Option<&str>) -> Vec<i64> {
+        self.get_books_sorted(collection, filter, crate::prefs::LIB_SORT_PATH, false)
+    }
+
+    /// Like get_books_in_collection(), in the order <sort> (LIB_SORT_*).
+    /// The "Recent" collection is always newest first.
+    pub fn get_books_sorted(&self, collection: Option<i64>, filter: Option<&str>, sort: u8, desc: bool) -> Vec<i64> {
         let like = filter.map(|f| format!("%{}%", f));
-        match (collection, like) {
-            (None, None) => self.ids("select id from Book order by path", &[]),
-            (None, Some(l)) => self.ids("select id from Book where path like ? order by path", &[&l]),
-            (Some(c), None) => self.ids(
-                "select id from Book where id in (select book from Contain where collection = ?) order by path",
-                &[&c],
-            ),
-            (Some(c), Some(l)) => self.ids(
-                "select id from Book where id in (select book from Contain where collection = ?) and path like ? order by path",
-                &[&c, &l],
-            ),
+        if collection.is_some() && collection == self.get_collection_by_name(&recent_name()) {
+            let c = collection.unwrap_or_default();
+            return match like {
+                None => self.ids("select b.id from Book b join Contain c on c.book = b.id where c.collection = ? order by c.rowid desc", &[&c]),
+                Some(l) => self.ids("select b.id from Book b join Contain c on c.book = b.id where c.collection = ? and b.path like ? order by c.rowid desc", &[&c, &l]),
+            };
         }
+        let key = match sort {
+            crate::prefs::LIB_SORT_NAME => "name collate nocase",
+            crate::prefs::LIB_SORT_SIZE => "size",
+            crate::prefs::LIB_SORT_ADDED => "added",
+            _ => "path",
+        };
+        let dir = if desc { "desc" } else { "asc" };
+        let order = format!("order by {key} {dir}, id {dir}");
+        match (collection, like) {
+            (None, None) => self.ids(&format!("select id from Book {order}"), &[]),
+            (None, Some(l)) => self.ids(&format!("select id from Book where path like ? {order}"), &[&l]),
+            (Some(c), None) => self.ids(&format!("select id from Book where id in (select book from Contain where collection = ?) {order}"), &[&c]),
+            (Some(c), Some(l)) => {
+                self.ids(&format!("select id from Book where id in (select book from Contain where collection = ?) and path like ? {order}"), &[&c, &l])
+            }
+        }
+    }
+
+    pub fn get_book_by_path(&self, path: &Path) -> Option<i64> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.con.query_row("select id from Book where path = ?", [path.to_string_lossy()], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Put <path> first in the "Recent" collection (created if needed),
+    /// adding it to the library if it is not there. Keeps RECENT_MAX books.
+    pub fn add_to_recent(&self, path: &Path) -> bool {
+        let name = recent_name();
+        if self.get_collection_by_name(&name).is_none() {
+            self.add_collection(&name);
+        }
+        let Some(coll) = self.get_collection_by_name(&name) else { return false };
+        let book = match self.get_book_by_path(path) {
+            Some(b) => b,
+            None => {
+                if !self.add_book(path, None) {
+                    return false;
+                }
+                let Some(b) = self.get_book_by_path(path) else { return false };
+                b
+            }
+        };
+        let _ = self.con.execute("delete from Contain where collection = ? and book = ?", params![coll, book]);
+        self.add_book_to_collection(book, coll);
+        let _ = self.con.execute(
+            "delete from Contain where collection = ?1 and rowid not in (select rowid from Contain where collection = ?1 order by rowid desc limit ?2)",
+            params![coll, RECENT_MAX],
+        );
+        true
+    }
+
+    pub fn get_watchlist(&self) -> Vec<(String, bool)> {
+        let Ok(mut st) = self.con.prepare("select cast(path as text), recursive from Watchlist order by path") else { return vec![] };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))).map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn add_watch(&self, path: &Path, recursive: bool) -> bool {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.con.execute("insert or replace into Watchlist (path, recursive) values (?, ?)", params![path.to_string_lossy(), recursive as i64]).is_ok()
+    }
+
+    pub fn remove_watch(&self, path: &str) {
+        let _ = self.con.execute("delete from Watchlist where path = ?", [path]);
+    }
+
+    /// Archives in the watched folders that are not in the library yet.
+    pub fn find_new_in_watchlist(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for (dir, recursive) in self.get_watchlist() {
+            let mut stack = vec![(PathBuf::from(dir), 0usize)];
+            while let Some((d, depth)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        if recursive && depth < 32 {
+                            stack.push((p, depth + 1));
+                        }
+                    } else if archive::has_ext(&p.to_string_lossy(), archive::ARCHIVE_EXTS) && self.get_book_by_path(&p).is_none()
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     fn book_str(&self, col: &str, book: i64) -> Option<String> {

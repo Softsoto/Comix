@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, ColorImage, Context, Id, Key, Pos2, Rect
 
 use crate::app::{fmt1, format_mib, App, STATUSBAR_H};
 use crate::archive::{self, ArchiveType};
-use crate::dialogs::{click_select, focus_window, list_row_bg, progress_window, scrolled, show_message, Buttons, Msg, UV};
+use crate::dialogs::{click_select, focus_window, list_row_bg, progress_window, scrolled, show_message, window, with_actions, Buttons, Msg, UV};
 use crate::gtk::{self, shade, BG, FG};
 use crate::i18n::{pyfmt, tr};
 use crate::icons::Icons;
@@ -53,6 +53,21 @@ struct Info {
     lines: Vec<String>,
 }
 
+/// Set when the viewer put a book in the "Recent" collection.
+static RECENT_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Put the archive <path> first in the "Recent" collection, in a thread
+/// (adding a new book reads the archive and makes its cover).
+pub fn add_to_recent_collection(path: PathBuf) {
+    let _ = std::thread::Builder::new().name("comix-recent".into()).spawn(move || {
+        if let Ok(b) = LibraryBackend::open() {
+            if b.add_to_recent(&path) {
+                RECENT_CHANGED.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+}
+
 const M_OPEN: u32 = 1;
 const M_REMOVE_FROM_COLL: u32 = 2;
 const M_REMOVE_BOOKS: u32 = 3;
@@ -83,6 +98,10 @@ pub struct LibraryWindow {
     tree_focus: bool,
     dirty: bool,
     size: Option<egui::Vec2>,
+    sort: u8,
+    sort_desc: bool,
+    /// The "Watched folders" window: list and selected row.
+    watch: Option<(Vec<(String, bool)>, Option<usize>)>,
 }
 
 enum Out {
@@ -120,13 +139,27 @@ impl LibraryWindow {
             tree_focus: false,
             dirty: true,
             size: None,
+            sort: prefs.lib_sort_key,
+            sort_desc: prefs.lib_sort_descending,
+            watch: None,
         };
         l.reveal();
+        if prefs.scan_watched_on_library_open {
+            l.scan_watched();
+        }
         Ok(l)
     }
 
     pub fn modal_open(&self) -> bool {
-        self.msg.is_some() || self.adding.is_some()
+        self.msg.is_some() || self.adding.is_some() || self.watch.is_some()
+    }
+
+    /// Add the new archives of the watched folders.
+    pub fn scan_watched(&mut self) -> usize {
+        let new = self.backend.find_new_in_watchlist();
+        let n = new.len();
+        self.add_books(new, None);
+        n
     }
 
     pub fn close(&mut self, prefs: &mut Prefs) {
@@ -135,6 +168,8 @@ impl LibraryWindow {
             a.lock().unwrap().cancel = true;
         }
         prefs.last_library_collection = Some(self.collection);
+        prefs.lib_sort_key = self.sort;
+        prefs.lib_sort_descending = self.sort_desc;
         if let Some(s) = self.size {
             prefs.lib_window_width = s.x;
             prefs.lib_window_height = s.y;
@@ -180,7 +215,7 @@ impl LibraryWindow {
     /// Reload the list of books and fetch missing covers in a thread.
     fn reload(&mut self, ctx: &Context) {
         self.dirty = false;
-        self.books = self.backend.get_books_in_collection(self.current(), self.filter.as_deref());
+        self.books = self.backend.get_books_sorted(self.current(), self.filter.as_deref(), self.sort, self.sort_desc);
         self.sel.clear();
         self.info = None;
         let want: Vec<(i64, String)> =
@@ -257,7 +292,7 @@ impl LibraryWindow {
     }
 
     fn ask(&mut self, primary: &str, secondary: &str, buttons: Buttons, entry: Option<String>, action: LibMsg) {
-        self.msg = Some(Msg { icon: "dialog-question", primary: tr(primary), secondary: tr(secondary), buttons, entry, action });
+        self.msg = Some(Msg { icon: "dialog-question", primary: tr(primary), secondary: tr(secondary), buttons, entry, secret: false, action });
     }
 
     fn remove_selected_from_collection(&mut self) {
@@ -572,6 +607,25 @@ impl LibraryWindow {
         if gtk::hscale(&mut ui1, "cover", &mut v, 50.0, 128.0, 150.0, None, true).0 {
             prefs.library_cover_size = v as u32;
         }
+        // Order of the books and watched folders.
+        let mid = Rect::from_min_size(pos2(right.left(), top.bottom() + 12.0), vec2(right.width(), 27.0));
+        let mut ui3 = ui.new_child(mk(mid, lr));
+        gtk::label(&mut ui3, &format!("{}:", tr("Sort by")));
+        let items = [tr("Path"), tr("Name"), tr("Size"), tr("Date added")];
+        let mut s = self.sort as usize;
+        if gtk::combo(&mut ui3, "lib-sort", &mut s, &items, 130.0) {
+            self.sort = s as u8;
+            self.dirty = true;
+        }
+        if gtk::check(&mut ui3, &mut self.sort_desc, &tr("Descending"), true).changed() {
+            self.dirty = true;
+        }
+        ui3.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let b = gtk::button(ui, icons.get("folder"), &tr("Watched folders..."), true);
+            if b.on_hover_text(tr("Folders whose new books are added to the library automatically.")).clicked() {
+                self.watch = Some((self.backend.get_watchlist(), None));
+            }
+        });
         // Buttons.
         let bot = Rect::from_min_max(pos2(right.left(), right.bottom() - 30.0), right.max);
         let mut ui2 = ui.new_child(mk(bot, lr));
@@ -583,7 +637,7 @@ impl LibraryWindow {
             if dir.is_dir() {
                 d = d.set_directory(dir);
             }
-            d = d.add_filter(tr("All Archives"), &["cbz", "cbr", "cbt", "cb7", "zip", "rar", "tar", "gz", "tgz", "bz2", "tbz", "7z"]).add_filter(tr("All files"), &["*"]);
+            d = d.add_filter(tr("All Archives"), archive::ARCHIVE_EXTS).add_filter(tr("All files"), &["*"]);
             if let Some(v) = d.pick_files() {
                 if let Some(p) = v.first().and_then(|p| p.parent()) {
                     prefs.path_of_last_browsed_in_filechooser = p.to_string_lossy().into_owned();
@@ -676,6 +730,10 @@ impl LibraryWindow {
                 }
             }
         }
+        if RECENT_CHANGED.swap(false, Ordering::SeqCst) {
+            self.rebuild_tree();
+            self.dirty |= self.current().is_some() && self.current() == self.backend.get_collection_by_name(&crate::library::recent_name());
+        }
         if self.dirty {
             self.reload(&ctx);
         }
@@ -741,6 +799,75 @@ impl App {
                 Some(true) => l.answer(m),
                 Some(false) => {}
                 None => l.msg = Some(m),
+            }
+        }
+        if let Some((mut list, mut sel)) = l.watch.take() {
+            let (mut close, mut scan, mut add, mut remove, mut toggle) = (false, false, false, false, false);
+            let mut picked = None;
+            let icons = self.icons.clone();
+            close |= window(ctx, "watch", &tr("Watched folders"), vec2(560.0, 380.0), false, |ui| {
+                gtk::dialog_bg(ui);
+                with_actions(
+                    ui,
+                    |ui| {
+                        let r = ui.max_rect().shrink(12.0);
+                        let text = tr("New books in these folders are added to the library when it opens, or with \"Scan now\".");
+                        gtk::wrapped_label(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &text, gtk::font(), r.width());
+                        let lr = Rect::from_min_max(pos2(r.left(), r.top() + 44.0), pos2(r.right(), r.bottom() - 30.0));
+                        let cr = Rect::from_min_max(pos2(r.left(), lr.bottom() + 6.0), r.max);
+                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cr).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        let mut rec = sel.and_then(|i| list.get(i)).map(|w| w.1).unwrap_or(false);
+                        toggle = gtk::check(&mut cui, &mut rec, &tr("Include subfolders"), sel.is_some()).changed();
+                        let rh = 22.0;
+                        scrolled(ui, Id::unique("watch-list"), lr, gtk::BASE, list.len() as f32 * rh, 44.0, |ui, cr| {
+                            for (i, (p, rec)) in list.iter().enumerate() {
+                                let rr = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
+                                if ui.interact(rr, Id::unique(("watch", i)), Sense::click()).clicked() {
+                                    picked = Some(i);
+                                }
+                                list_row_bg(ui, rr, i, sel == Some(i));
+                                let fg = if sel == Some(i) { gtk::SEL_FG } else { FG };
+                                let label = if *rec { format!("{}   ({})", p, tr("with subfolders")) } else { p.clone() };
+                                let label = gtk::ellipsize_middle(&ui.ctx().clone(), &label, &gtk::font(), rr.width() - 12.0);
+                                ui.painter().text(pos2(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, label, gtk::font(), fg);
+                            }
+                        });
+                    },
+                    |ui| {
+                        add = gtk::button(ui, icons.get("add"), &tr("Add folder..."), true).clicked();
+                        remove = gtk::button(ui, icons.get("remove"), &tr("Remove"), sel.is_some()).clicked();
+                    },
+                    |ui| {
+                        close |= gtk::button(ui, icons.get("stop"), &crate::i18n::trm("_Close"), true).clicked();
+                        scan = gtk::button(ui, icons.get("refresh"), &tr("Scan now"), !list.is_empty()).clicked();
+                    },
+                );
+            });
+            if picked.is_some() {
+                sel = picked;
+            }
+            if add {
+                if let Some(d) = rfd::FileDialog::new().set_title(tr("Add folder...")).pick_folder() {
+                    l.backend.add_watch(&d, true);
+                }
+            }
+            if let (true, Some(i)) = (remove, sel) {
+                if let Some(w) = list.get(i) {
+                    l.backend.remove_watch(&w.0);
+                }
+                sel = None;
+            }
+            if let (true, Some(w)) = (toggle, sel.and_then(|i| list.get(i))) {
+                l.backend.add_watch(Path::new(&w.0), !w.1);
+            }
+            list = l.backend.get_watchlist();
+            if scan {
+                let n = l.scan_watched();
+                l.status = if n == 0 { tr("There are no new books in the watched folders.") } else { fmt1("Adding %d new book(s)...", &n) };
+                close = true;
+            }
+            if !close {
+                l.watch = Some((list, sel));
             }
         }
         if let Some(a) = l.adding.clone() {
