@@ -30,15 +30,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: RAR tools on an encrypted archive
-        continue-on-error: true
-        run: |
-          r=$PWD/tests/fixtures/prueba-clave.cbr
-          for t in "bsdtar -x -f - <$r" "unrar x -o+ -p- -idp -- $r" "unrar x -o+ -pclave -idp -- $r"; do
-            d=$(mktemp -d); (cd $d && eval "$t"; echo "exit=$?"); ls -la $d; od -A d -t x1 -N 16 $d/* 2>/dev/null | head -3
-          done
-          bsdtar --version
-
       - name: Tests
         run: cargo test --locked
 

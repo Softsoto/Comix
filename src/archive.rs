@@ -324,6 +324,7 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
     }
     let pw = password(&path);
     let (mut started, mut encrypted) = (false, false);
+    let mut partial: Option<RarDir> = None;
     for mut cmd in rar_commands(&path, pw.as_deref()) {
         let dir = std::env::temp_dir().join(format!("comix-rar-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -341,11 +342,21 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
             encrypted = true;
             continue;
         }
-        // A damaged archive still shows the pages that could be unpacked;
-        // only empty files (what libarchive leaves of encrypted entries)
-        // mean that this program could not read it.
+        if out.status.success() {
+            let d = Arc::new(d);
+            *LAST_RAR.lock().unwrap() = Some(d.clone());
+            return Ok(d);
+        }
+        // A damaged archive still shows the pages that could be unpacked,
+        // but only if no other program reads it whole: old libarchive fails
+        // on encrypted RAR5 without saying so and leaves pieces behind.
         let some_data = d.files.values().any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
-        if some_data || (out.status.success() && d.files.is_empty()) {
+        if some_data && partial.is_none() {
+            partial = Some(d);
+        }
+    }
+    if !encrypted {
+        if let Some(d) = partial {
             let d = Arc::new(d);
             *LAST_RAR.lock().unwrap() = Some(d.clone());
             return Ok(d);
