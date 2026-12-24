@@ -57,6 +57,7 @@ jobs:
             kill $pid; wait $pid || true
           }
           name=visor shoot tests/fixtures/prueba-rar5.cbr
+          grep -q 'comix: ' shots/log.txt && { echo "Comix no pudo abrir el CBR"; exit 1; }
           name=biblioteca shoot -l
           cargo test --locked write_demo_pdf -- --ignored
           name=pdf shoot target/demo.pdf

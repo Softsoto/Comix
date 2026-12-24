@@ -334,6 +334,11 @@ fn rar_dir(path: &Path) -> Result<Arc<RarDir>, String> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        // A locale that is not installed makes bsdtar and unrar skip names
+        // with accents; C.UTF-8 always exists, and keeps their messages in
+        // English for mentions_password().
+        #[cfg(unix)]
+        cmd.env("LC_ALL", "C.UTF-8");
         let Ok(out) = cmd.current_dir(&dir).output() else { continue };
         started = true;
         walk(&dir, &dir, &mut d.files);
