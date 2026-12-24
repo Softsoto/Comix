@@ -621,7 +621,11 @@ impl LibraryWindow {
             self.dirty = true;
         }
         ui3.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = gtk::button(ui, icons.get("folder"), &tr("Watched folders..."), true);
+            // In a narrow window only the icon fits next to the sort controls.
+            let label = tr("Watched folders...");
+            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), egui::FontId::proportional(13.0), egui::Color32::BLACK).size().x);
+            let label = if ui.available_width() < text_w + 48.0 { String::new() } else { label };
+            let b = gtk::button(ui, icons.get("folder"), &label, true);
             if b.on_hover_text(tr("Folders whose new books are added to the library automatically.")).clicked() {
                 self.watch = Some((self.backend.get_watchlist(), None));
             }

@@ -797,3 +797,50 @@ fn readme_shots() {
     d.settle();
     d.shot(MAIN, "r-doble");
 }
+
+/// Captures of what 5.1 added, for the web page (COMIX_DEMO as above).
+#[test]
+#[ignore]
+fn web_shots() {
+    let _s = sandbox();
+    let mut books: Vec<PathBuf> = std::fs::read_dir(std::env::var("COMIX_DEMO").unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "cbz")).collect();
+    books.sort();
+    let t = crate::i18n::tr;
+    let mut d = Driver::new(es(), Some(books[0].clone()), vec2(860.0, 900.0), 1.0);
+    d.settle();
+    d.settle();
+    d.key(MAIN, Key::Tab, Modifiers::NONE);
+    d.shot(MAIN, "w-datos");
+    d.act(Act::Osd);
+    d.settle();
+    let ir = d.app.menu_titles()[3].clone();
+    d.click(MAIN, &ir);
+    d.shot(MAIN, "w-ir");
+    d.key(MAIN, Key::Escape, Modifiers::NONE);
+    d.act(Act::InvertColors);
+    d.settle();
+    d.shot(MAIN, "w-invertido");
+    d.act(Act::InvertColors);
+    d.act(Act::Preferences);
+    let prefs = t("Preferences");
+    d.click(&prefs, &t("Shortcuts"));
+    d.shot(&prefs, "w-atajos");
+    d.click(&prefs, &t("Open with"));
+    d.click(&prefs, &t("Add command"));
+    d.shot(&prefs, "w-abrir-con");
+    d.click(&prefs, &t("Behaviour"));
+    d.shot(&prefs, "w-comportamiento");
+    d.close(&prefs);
+    d.app.prefs.library_cover_size = 128;
+    d.app.prefs.lib_window_width = 860.0;
+    d.app.prefs.lib_window_height = 480.0;
+    d.act(Act::Library);
+    d.app.library.as_mut().unwrap().add_books(books.clone(), None);
+    for _ in 0..40 {
+        d.settle();
+    }
+    let lib = t("Library");
+    d.click_at(&lib, pos2(330.0, 120.0), PointerButton::Primary);
+    d.settle();
+    d.shot(&lib, "w-biblioteca");
+}
