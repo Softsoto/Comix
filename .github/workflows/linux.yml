@@ -22,7 +22,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-0 \
             libwayland-dev libgl1-mesa-dev libgl1-mesa-dri libegl1 \
-            libarchive-tools xvfb x11-apps imagemagick
+            libarchive-tools xvfb x11-apps x11-utils imagemagick
           # unrar (multiverse) lets the test of encrypted RAR run for real.
           sudo apt-get install -y --no-install-recommends unrar || true
 
@@ -52,6 +52,8 @@ jobs:
             sleep 10
             kill -0 $pid || { cat shots/log.txt; echo "Comix se cerró solo"; exit 1; }
             xwd -root -silent | convert xwd:- "shots/$name.png"
+            xwininfo -root -tree | grep -i comix || true
+            cat shots/log.txt
             kill $pid; wait $pid || true
           }
           name=visor shoot tests/fixtures/prueba-rar5.cbr
