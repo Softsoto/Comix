@@ -10,7 +10,7 @@ use egui::{pos2, vec2, Align2, Color32, ColorImage, Context, Id, Key, Pos2, Rect
 use crate::app::{fmt1, format_mib, App, STATUSBAR_H};
 use crate::archive::{self, ArchiveType};
 use crate::dialogs::{click_select, focus_window, list_row_bg, progress_window, scrolled, show_message, window, with_actions, Buttons, Msg, UV};
-use crate::gtk::{self, shade, BG, FG};
+use crate::gtk::{self, shade, bg, fg};
 use crate::i18n::{pyfmt, tr};
 use crate::icons::Icons;
 use crate::imageops;
@@ -432,7 +432,7 @@ impl LibraryWindow {
         let mut menu = None;
         let mut begin = None;
         let mut hover = None;
-        scrolled(ui, Id::unique("lib-tree"), r, gtk::BASE, self.rows.len() as f32 * rh, 42.0, |ui, cr| {
+        scrolled(ui, Id::unique("lib-tree"), r, gtk::base(), self.rows.len() as f32 * rh, 42.0, |ui, cr| {
             let ptr = ui.ctx().pointer_hover_pos();
             for (i, row) in self.rows.iter().enumerate() {
                 let rr = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
@@ -459,7 +459,7 @@ impl LibraryWindow {
                 if over && self.drag.as_ref().is_some_and(|d| self.drop_text(d, Some(row.id)).is_some()) {
                     gtk::border(ui.painter(), rr, 0.0, Color32::BLACK);
                 }
-                let fg = if on { gtk::SEL_FG } else { FG };
+                let fg = if on { gtk::sel_fg() } else { fg() };
                 if row.children {
                     let d = if self.expanded.contains(&row.id) { gtk::Dir::Down } else { gtk::Dir::Right };
                     gtk::arrow(ui.painter(), ex.center(), 8.0, d, fg);
@@ -753,8 +753,8 @@ impl LibraryWindow {
         let mut out = self.book_area(ui, area, prefs.library_cover_size as f32, icons);
         self.tree(ui, tree);
         out = self.controls(ui, ctl, prefs, icons).or(out);
-        gtk::hline(ui.painter(), status.left(), status.right(), status.top(), shade(BG, 0.8));
-        ui.painter().text(status.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &self.status, gtk::font(), FG);
+        gtk::hline(ui.painter(), status.left(), status.right(), status.top(), shade(bg(), 0.8));
+        ui.painter().text(status.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &self.status, gtk::font(), fg());
         gtk::resize_grip(ui.painter(), status);
         if let (Some(Drag::Books(v)), Some(p)) = (&self.drag, ctx.pointer_hover_pos()) {
             // Cover under the pointer, plus a red badge for several books.
@@ -823,14 +823,14 @@ impl App {
                         let mut rec = sel.and_then(|i| list.get(i)).map(|w| w.1).unwrap_or(false);
                         toggle = gtk::check(&mut cui, &mut rec, &tr("Include subfolders"), sel.is_some()).changed();
                         let rh = 22.0;
-                        scrolled(ui, Id::unique("watch-list"), lr, gtk::BASE, list.len() as f32 * rh, 44.0, |ui, cr| {
+                        scrolled(ui, Id::unique("watch-list"), lr, gtk::base(), list.len() as f32 * rh, 44.0, |ui, cr| {
                             for (i, (p, rec)) in list.iter().enumerate() {
                                 let rr = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
                                 if ui.interact(rr, Id::unique(("watch", i)), Sense::click()).clicked() {
                                     picked = Some(i);
                                 }
                                 list_row_bg(ui, rr, i, sel == Some(i));
-                                let fg = if sel == Some(i) { gtk::SEL_FG } else { FG };
+                                let fg = if sel == Some(i) { gtk::sel_fg() } else { fg() };
                                 let label = if *rec { format!("{}   ({})", p, tr("with subfolders")) } else { p.clone() };
                                 let label = gtk::ellipsize_middle(&ui.ctx().clone(), &label, &gtk::font(), rr.width() - 12.0);
                                 ui.painter().text(pos2(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, label, gtk::font(), fg);

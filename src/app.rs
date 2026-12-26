@@ -11,7 +11,7 @@ use image::RgbaImage;
 
 use crate::bookmarks::{Bookmark, BookmarksStore, ReadingLog, RecentFiles};
 use crate::filehandler::{Entry, FileHandler, Nav};
-use crate::gtk::{self, shade, BG, FG};
+use crate::gtk::{self, bg, fg};
 use crate::i18n::{pyfmt, tr, trm};
 use crate::icons::Icons;
 use crate::imageops::{self, Enhance};
@@ -230,6 +230,7 @@ impl App {
             app.set_fullscreen(ctx, true);
         }
         crate::prefs::set_temp_dir(&app.prefs.temp_dir);
+        crate::theme::apply(ctx, &crate::theme::find(&app.prefs.theme));
         imageops::set_color_management(app.prefs.color_management);
         app.update_single_instance(ctx);
         app
@@ -1742,7 +1743,7 @@ impl App {
         let list = Rect::from_min_max(rect.min, pos2(rect.right() - gtk::SCROLLBAR_W, rect.bottom()));
         let sb = Rect::from_min_max(pos2(list.right(), rect.top()), rect.max);
         let p = ui.painter_at(list);
-        gtk::fill(&p, list, gtk::BASE);
+        gtk::fill(&p, list, gtk::base());
         let n = self.thumbbar.thumbs.len();
         let heights: Vec<f32> = (0..n).map(|i| self.thumb_row_h(i, ppp)).collect();
         let total: f32 = heights.iter().sum();
@@ -1763,6 +1764,7 @@ impl App {
         }
         self.thumbbar.scroll = self.thumbbar.scroll.clamp(0.0, (total - list.height()).max(0.0));
         let mut y = list.top() - self.thumbbar.scroll;
+        let comic = gtk::style() == crate::theme::Style::Comic;
         let mut clicked: Option<usize> = None;
         let click_pos = if resp.clicked() { resp.interact_pointer_pos() } else { None };
         for (i, h) in heights.iter().enumerate() {
@@ -1772,14 +1774,31 @@ impl App {
                 continue;
             }
             let selected = i == sel || (self.displayed_double() && i == sel + 1);
-            if selected {
-                gtk::grad_rect(&p, row, 0.0, shade(gtk::SEL_BG, 1.04), shade(gtk::SEL_BG, 0.94));
+            if selected && !comic {
+                gtk::row_selected_bg(&p, row);
             }
             if let Some(t) = self.thumbbar.thumbs[i].tex.as_ref() {
                 let sz = vec2(t.resolution()[0] as f32, t.resolution()[1] as f32) / ppp;
                 let r = Rect::from_center_size(row.center(), sz);
                 let r = Rect::from_min_size(snap(r.min, ppp), sz);
-                p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if comic {
+                    // Panels of a page: inked frame, hard shadow, white gutter.
+                    let l = gtk::look();
+                    let fr = r.expand(1.0);
+                    p.rect_filled(fr.translate(vec2(3.0, 3.0)), 0.0, l.ink);
+                    if selected {
+                        p.rect_filled(fr.expand(4.0), 0.0, l.sel_bg);
+                    }
+                    p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    gtk::border_w(&p, fr.expand(1.0), 0.0, l.line, l.ink);
+                    if i == sel {
+                        gtk::stamp(&p, pos2(r.center().x, r.bottom() - 14.0), &tr("HERE"), gtk::font_heading(15.0), l.accent, -0.22);
+                    } else if i < sel {
+                        gtk::stamp(&p, pos2(r.center().x, r.center().y), &tr("READ"), gtk::font_heading(12.0), gtk::mix(l.ink, l.base, 0.35), 0.18);
+                    }
+                } else {
+                    p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
             }
             if let Some(cp) = click_pos {
                 if row.contains(cp) {
@@ -1918,13 +1937,13 @@ impl App {
 
     fn draw_menubar(&mut self, ui: &mut Ui, rect: Rect) -> Rect {
         let p = ui.painter().clone();
-        gtk::grad_rect(&p, rect, 0.0, shade(BG, 1.02), shade(BG, 0.94));
-        gtk::hline(&p, rect.left(), rect.right(), rect.bottom() - 1.0, shade(BG, 0.75));
+        gtk::bar_bg(&p, rect, gtk::Bar::Menu);
+        let mfont = gtk::menubar_font();
         let titles = self.menu_titles();
         let mut x = rect.left() + 2.0;
         let any_open = matches!(self.open_menu, Some(OpenMenu::Bar(_)));
         for (i, t) in titles.iter().enumerate() {
-            let w = gtk::text_width(ui, t, gtk::font()) + 16.0;
+            let w = gtk::text_width(ui, t, mfont.clone()) + 16.0;
             let r = Rect::from_min_size(pos2(x, rect.top() + 1.0), vec2(w, rect.height() - 3.0));
             x += w;
             let resp = ui.interact(r, Id::unique(("menubar", i)), Sense::click());
@@ -1944,7 +1963,7 @@ impl App {
             if is_open {
                 gtk::selected_bg(&p, r, 2.0);
             }
-            p.text(r.center(), Align2::CENTER_CENTER, t, gtk::font(), if is_open { gtk::SEL_FG } else { FG });
+            p.text(r.center(), Align2::CENTER_CENTER, t, mfont.clone(), if is_open { gtk::sel_fg() } else { gtk::bar_fg(gtk::Bar::Menu) });
         }
         rect
     }
@@ -1953,7 +1972,7 @@ impl App {
         let titles = self.menu_titles();
         let mut x = rect.left() + 2.0;
         for t in titles.iter().take(idx) {
-            x += gtk::text_width(ui, t, gtk::font()) + 16.0;
+            x += gtk::text_width(ui, t, gtk::menubar_font()) + 16.0;
         }
         x
     }
@@ -1961,8 +1980,7 @@ impl App {
     fn draw_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
-        gtk::grad_rect(&p, rect, 0.0, shade(BG, 1.0), shade(BG, 0.93));
-        gtk::hline(&p, rect.left(), rect.right(), rect.bottom() - 1.0, shade(BG, 0.75));
+        gtk::bar_bg(&p, rect, gtk::Bar::Tool);
         let bw = 34.0;
         let bh = 32.0;
         let y = rect.center().y - bh / 2.0;
@@ -1993,6 +2011,9 @@ impl App {
             (Some(Act::Lens), "comix-lens", "Magnifying glass", self.lens_active),
         ];
         let total: f32 = right.iter().map(|r| if r.0.is_some() { bw } else { 10.0 }).sum();
+        if gtk::style() == crate::theme::Style::Comic {
+            self.draw_masthead(&p, Rect::from_min_max(pos2(x + 10.0, rect.top()), pos2(rect.right() - 4.0 - total - 10.0, rect.bottom())));
+        }
         let mut x = rect.right() - 4.0 - total;
         for (act, icon, tip, active) in right {
             match act {
@@ -2012,6 +2033,41 @@ impl App {
         for a in acts {
             self.activate(&ctx, a);
         }
+    }
+
+    /// The cover of a comic book in the toolbar: the COMIX logo, the issue
+    /// number (the page) and the title of the book.
+    fn draw_masthead(&self, p: &egui::Painter, r: Rect) {
+        if r.width() < 110.0 {
+            return;
+        }
+        let l = gtk::look();
+        let p = p.with_clip_rect(r);
+        let logo = gtk::font_heading(31.0);
+        let lr = gtk::outlined_text(&p, pos2(r.left(), r.center().y + 1.0), Align2::LEFT_CENTER, "COMIX", logo, l.accent, l.ink, 2.0);
+        if !self.fh.file_loaded {
+            return;
+        }
+        // The issue number in a yellow burst.
+        let c = pos2(lr.right() + 26.0, r.center().y);
+        if c.x + 22.0 > r.right() {
+            return;
+        }
+        gtk::starburst(&p, c, 18.0, 13.0, 12, l.sel_bg, egui::Stroke::new(1.5, l.ink));
+        let num = (self.fh.current_index() + 1).to_string();
+        p.text(c - vec2(0.0, 5.0), Align2::CENTER_CENTER, "N\u{ba}", gtk::font_heading(10.0), l.ink);
+        p.text(c + vec2(0.0, 4.0), Align2::CENTER_CENTER, &num, gtk::font_heading(if num.len() > 2 { 12.0 } else { 15.0 }), l.ink);
+        let x0 = c.x + 26.0;
+        let room = r.right() - x0;
+        if room < 40.0 {
+            return;
+        }
+        let name = self.fh.get_pretty_current_filename();
+        let title = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
+        let f = gtk::font_heading(18.0);
+        let ctx = p.ctx().clone();
+        let t = gtk::ellipsize_middle(&ctx, &title, &f, room);
+        p.text(pos2(x0, r.center().y + 1.0), Align2::LEFT_CENTER, t, f, l.ink);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2064,15 +2120,35 @@ impl App {
             self.popup_state = PopupState::default();
         }
         let p = ui.painter();
-        gtk::fill(p, rect, BG);
-        gtk::hline(p, rect.left(), rect.right(), rect.top(), Color32::WHITE);
+        gtk::bar_bg(p, rect, gtk::Bar::Status);
+        let comic = gtk::style() == crate::theme::Style::Comic;
+        // In the comic style messages are said in a balloon above the
+        // statusbar, which stays a narrator's caption.
+        if comic {
+            if let Some(m) = &self.status_message {
+                let l = gtk::look();
+                let f = gtk::font_bold();
+                let w = gtk::text_width(ui, m, f.clone()).min(rect.width() - 80.0);
+                let body = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() - 50.0), vec2(w + 30.0, 32.0));
+                let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("status-balloon")));
+                for s in gtk::balloon_shapes(body, pos2(body.left() + 40.0, rect.top() + 2.0), l.base, l.ink, l.line) {
+                    lp.add(s);
+                }
+                let ctx = ui.ctx().clone();
+                lp.text(body.center(), Align2::CENTER_CENTER, gtk::ellipsize_middle(&ctx, m, &f, w), f, l.ink);
+            }
+        }
         let text = match &self.status_message {
+            Some(_) if comic => String::new(),
             Some(m) => format!(" {}", m),
-            None if self.fh.file_loaded => format!(" {}", self.status_fields().join("      |      ")),
+            None if self.fh.file_loaded => {
+                let s = format!(" {}", self.status_fields().join("      |      "));
+                if comic { s.to_uppercase() } else { s }
+            }
             None => String::new(),
         };
         let clip = p.with_clip_rect(rect.shrink2(vec2(2.0, 0.0)));
-        clip.text(pos2(rect.left() + 2.0, rect.center().y), Align2::LEFT_CENTER, text, gtk::font(), FG);
+        clip.text(pos2(rect.left() + 2.0, rect.center().y), Align2::LEFT_CENTER, text, gtk::font(), gtk::bar_fg(gtk::Bar::Status));
         if !self.is_fullscreen {
             gtk::resize_grip(p, rect);
         }
@@ -2108,7 +2184,7 @@ impl App {
         }
         let [r, g, b] = self.bg_colour;
         let p = ui.painter_at(area);
-        gtk::fill(&p, area, Color32::from_rgb(r, g, b));
+        gtk::viewer_bg(&p, area, Color32::from_rgb(r, g, b));
         let bx = self.box_size();
         let pad_x = ((area_px.x - bx.x) / 2.0).floor().max(0.0);
         let pad_y = ((area_px.y - bx.y) / 2.0).floor().max(0.0);
@@ -2251,18 +2327,18 @@ impl App {
         let w = lines
             .iter()
             .enumerate()
-            .map(|(i, l)| ctx.fonts_mut(|f| f.layout_no_wrap(l.clone(), if i == 0 { bold.clone() } else { font.clone() }, FG).size().x))
+            .map(|(i, l)| ctx.fonts_mut(|f| f.layout_no_wrap(l.clone(), if i == 0 { bold.clone() } else { font.clone() }, fg()).size().x))
             .fold(0.0, f32::max)
             .min(area.width() - 40.0);
         let h = lines.len() as f32 * 19.0 + 18.0;
         let r = Rect::from_min_size(pos2(area.left() + 12.0, area.bottom() - h - 12.0), vec2(w + 24.0, h));
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("osd")));
-        p.rect_filled(r, CornerRadius::ZERO, gtk::INFO_BORDER);
-        p.rect_filled(r.shrink(1.0), CornerRadius::ZERO, gtk::INFO_BG);
+        p.rect_filled(r, CornerRadius::ZERO, gtk::info_border());
+        p.rect_filled(r.shrink(1.0), CornerRadius::ZERO, gtk::info_bg());
         let clip = p.with_clip_rect(r.shrink(6.0));
         for (i, l) in lines.iter().enumerate() {
             let f = if i == 0 { bold.clone() } else { font.clone() };
-            clip.text(pos2(r.left() + 12.0, r.top() + 9.0 + i as f32 * 19.0), Align2::LEFT_TOP, l, f, FG);
+            clip.text(pos2(r.left() + 12.0, r.top() + 9.0 + i as f32 * 19.0), Align2::LEFT_TOP, l, f, fg());
         }
     }
 
@@ -2365,6 +2441,11 @@ impl App {
     }
 
     fn frame_logic(&mut self, ctx: &Context) {
+        // A new theme (or skin being edited) brings its own icons.
+        let key = crate::icons::key_for(&crate::theme::current(), ctx.pixels_per_point());
+        if self.icons.key != key {
+            self.icons = std::sync::Arc::new(Icons::load(ctx));
+        }
         if !self.started {
             self.started = true;
             if let Some((p, page)) = self.pending_open.take() {
@@ -2473,7 +2554,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.frame_logic(&ctx);
         let full = ui.max_rect();
-        gtk::fill(ui.painter(), full, BG);
+        gtk::fill(ui.painter(), full, bg());
         let modal = self.dialogs.is_modal_open() || self.library.as_ref().map(|l| l.modal_open()).unwrap_or(false);
         if modal {
             ui.disable();
@@ -2602,7 +2683,7 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG.to_normalized_gamma_f32()
+        bg().to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

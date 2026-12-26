@@ -44,6 +44,14 @@ de hoy. Conserva la interfaz, los iconos y los atajos de la versión 4 de 2009.
   nuevos solas.
 - Marcadores con notas, comentarios y editor para reordenar o quitar páginas.
 - 15 idiomas además del inglés, y pantallas de alta densidad.
+- Temas: el Clearlooks de 2009, Industrial y Niebla; Moderno y Moderno oscuro
+  con tipografía Inter e iconos de línea; y Viñeta, que convierte el programa
+  en una revista de cómic (cabecera de portada con el número de página,
+  miniaturas como viñetas, avisos en bocadillos, trama de puntos de imprenta
+  e iconos entintados).
+- Pieles: cualquiera puede crear la suya en Preferencias > Apariencia, con un
+  editor que muestra los cambios al momento, y compartirla como un pequeño
+  archivo `.comixskin`.
 
 ## Capturas
 
@@ -94,12 +102,12 @@ Los PDF se dibujan con un motor propio en Rust, sin programas externos.
 
 ## Linux
 
-Descarga `Comix-5.2.0-linux-x64.tar.gz` (x86-64, glibc 2.35 o posterior:
+Descarga `Comix-5.3.0-linux-x64.tar.gz` (x86-64, glibc 2.35 o posterior:
 Ubuntu 22.04, Debian 12, Fedora 36 o más recientes). Para instalarlo en tu
 usuario, con su entrada en el menú de aplicaciones:
 
-    tar xzf Comix-5.2.0-linux-x64.tar.gz
-    cd Comix-5.2.0-linux-x64
+    tar xzf Comix-5.3.0-linux-x64.tar.gz
+    cd Comix-5.3.0-linux-x64
     ./install.sh            # ./install.sh --uninstall para quitarlo
 
 Funciona con X11 y Wayland. Los RAR necesitan `bsdtar` (paquete
@@ -124,7 +132,11 @@ ventanas ni usan la GPU: dejan capturas en `target/ui`.
 - [Comix original](https://comix.sourceforge.net/) © 2005-2009 Pontus Ekberg.
   Iconos de Victor Castillejo.
 - Versión 5, en Rust © 2026 Sebastian Sotomontes.
-- Iconos del proyecto Tango y tipografía DejaVu. Bibliotecas en `THIRD-PARTY.txt`.
+- Iconos del proyecto Tango y tipografía DejaVu. Tipografías Inter (Rasmus
+  Andersson), Comic Neue (Craig Rozynski y Hrant Papazian) y Bangers (Vernon
+  Adams), con licencia SIL OFL 1.1; sus licencias están en `assets/fonts`.
+  Iconos de los temas Moderno y Viñeta dibujados para Comix. Bibliotecas en
+  `THIRD-PARTY.txt`.
 - Los traductores figuran en Ayuda > Acerca de > Créditos.
 - Las páginas de las capturas son de *Little Nemo in Slumberland*, de Winsor
   McCay (1905-1906), en dominio público.

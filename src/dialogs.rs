@@ -11,7 +11,7 @@ use crate::app::{fmt1, format_mib, upload, wheel_steps, App};
 use crate::archive::{self, ImageSource};
 use crate::bookmarks::Bookmark;
 use crate::filehandler::{Entry, FileHandler};
-use crate::gtk::{self, shade, BG, FG};
+use crate::gtk::{self, shade, bg, fg};
 use crate::i18n::{self, tr, trm};
 use crate::icons::Icons;
 use crate::imageops;
@@ -103,9 +103,21 @@ impl<A> Msg<A> {
 pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<bool> {
     let mut answer = None;
     let w = 440.0;
-    let h2 = ctx.fonts_mut(|f| f.layout(m.secondary.clone(), gtk::font(), FG, w - 80.0).size().y);
-    let h1 = ctx.fonts_mut(|f| f.layout(m.primary.clone(), gtk::font_sized(15.0, true), FG, w - 80.0).size().y);
-    let size = vec2(w, h1 + h2 + if m.entry.is_some() { 35.0 } else { 0.0 } + if m.check.is_some() { 28.0 } else { 0.0 } + 90.0);
+    let h2 = ctx.fonts_mut(|f| f.layout(m.secondary.clone(), gtk::font(), fg(), w - 80.0).size().y);
+    let h1 = ctx.fonts_mut(|f| f.layout(m.primary.clone(), gtk::font_sized(15.0, true), fg(), w - 80.0).size().y);
+    let comic = gtk::style() == crate::theme::Style::Comic;
+    // The comic style shouts a sound word over the message, said in a balloon.
+    let shout = if comic {
+        Some(match m.icon {
+            "dialog-warning" => tr("WATCH OUT!"),
+            "dialog-error" => tr("CRASH!"),
+            "dialog-question" => tr("HUH?"),
+            _ => tr("PSST!"),
+        })
+    } else {
+        None
+    };
+    let size = vec2(w, h1 + h2 + if m.entry.is_some() { 35.0 } else { 0.0 } + if m.check.is_some() { 28.0 } else { 0.0 } + 90.0 + if comic { 52.0 } else { 0.0 });
     let closed = window(ctx, "message", "Comix", size, false, |ui| {
         let mut enter = false;
         with_actions(
@@ -113,11 +125,18 @@ pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<b
             |ui| {
                 let r = ui.max_rect();
                 if let Some(t) = icons.get(m.icon) {
-                    ui.painter().image(t.id(), Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(32.0, 32.0)), UV, Color32::WHITE);
+                    let top = if comic { 48.0 } else { 4.0 };
+                    ui.painter().image(t.id(), Rect::from_min_size(r.min + vec2(4.0, top), vec2(32.0, 32.0)), UV, Color32::WHITE);
                 }
+                if let Some(s) = &shout {
+                    let l = gtk::look();
+                    gtk::outlined_text(ui.painter(), r.min + vec2(50.0, 0.0), Align2::LEFT_TOP, s, gtk::font_heading(28.0), l.accent, l.ink, 2.0);
+                    ui.add_space(40.0);
+                }
+                let balloon = ui.painter().add(egui::Shape::Noop);
                 ui.horizontal_top(|ui| {
                     ui.add_space(50.0);
-                    ui.vertical(|ui| {
+                    let col = ui.vertical(|ui| {
                         gtk::wrapped_label(ui, &m.primary, gtk::font_sized(15.0, true), w - 80.0);
                         ui.add_space(6.0);
                         gtk::wrapped_label(ui, &m.secondary, gtk::font(), w - 80.0);
@@ -136,6 +155,12 @@ pub fn show_message<A>(ctx: &Context, icons: &Icons, m: &mut Msg<A>) -> Option<b
                             let _ = gtk::check(ui, on, label, true);
                         }
                     });
+                    if comic {
+                        let l = gtk::look();
+                        let body = col.response.rect.expand2(vec2(12.0, 8.0));
+                        let tail = pos2(r.left() + 36.0, r.top() + 64.0);
+                        ui.painter().set(balloon, egui::Shape::Vec(gtk::balloon_shapes(body, tail, l.base, l.ink, l.line)));
+                    }
                 });
             },
             |_| {},
@@ -252,11 +277,29 @@ pub struct Dialogs {
     key_note: String,
     /// "Go to page": the page in the spin box and its thumbnail.
     goto: Option<(f64, Option<(usize, TextureHandle)>)>,
+    /// The skin being edited, and the theme to go back to on Cancel.
+    skin: Option<(crate::theme::Theme, crate::theme::Theme)>,
 }
 
 impl Dialogs {
     pub fn is_modal_open(&self) -> bool {
-        self.msg.is_some() || self.edit.is_some() || self.bm.is_some() || self.goto.is_some()
+        self.msg.is_some() || self.edit.is_some() || self.bm.is_some() || self.goto.is_some() || self.skin.is_some()
+    }
+
+    /// Open the skin editor on <t> (a copy of a theme to start from).
+    pub fn open_skin_editor(&mut self, t: crate::theme::Theme) {
+        let before = (*crate::theme::current()).clone();
+        self.skin = Some((t, before));
+    }
+
+    pub fn skin_editor_open(&self) -> bool {
+        self.skin.is_some()
+    }
+
+    /// The skin in the editor (tests change it as the widgets would).
+    #[cfg(test)]
+    pub fn skin_mut(&mut self) -> Option<&mut crate::theme::Theme> {
+        self.skin.as_mut().map(|s| &mut s.0)
     }
 
     pub fn open_goto(&mut self, page: usize) {
@@ -434,6 +477,7 @@ impl App {
         self.dlg_edit(ctx);
         self.dlg_bookmarks(ctx);
         self.dlg_goto(ctx);
+        self.dlg_skin(ctx);
         self.dlg_about(ctx);
         self.dlg_maintenance(ctx);
         if let Some(mut m) = self.dialogs.msg.take() {
@@ -514,7 +558,7 @@ impl App {
         let mut pick = None;
         let mut start = None;
         let kw = 190.0;
-        scrolled(ui, Id::unique("keys-list"), list, gtk::BASE, menu::BINDINGS.len() as f32 * rh, 44.0, |ui, cr| {
+        scrolled(ui, Id::unique("keys-list"), list, gtk::base(), menu::BINDINGS.len() as f32 * rh, 44.0, |ui, cr| {
             for (i, b) in menu::BINDINGS.iter().enumerate() {
                 let rr = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
                 if !rr.intersects(ui.clip_rect()) {
@@ -528,7 +572,7 @@ impl App {
                 }
                 let on = sel == Some(i);
                 list_row_bg(ui, rr, i, on);
-                let fg = if on { gtk::SEL_FG } else { FG };
+                let fg = if on { gtk::sel_fg() } else { fg() };
                 let label = trm(b.label).trim_end_matches("...").to_string();
                 let label = gtk::ellipsize_middle(&ui.ctx().clone(), &label, &gtk::font(), rr.width() - kw - 16.0);
                 ui.painter().text(pos2(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, label, gtk::font(), fg);
@@ -648,6 +692,74 @@ impl App {
     }
 
     fn prefs_appearance(&mut self, ui: &mut Ui) {
+        let themes = crate::theme::all();
+        let mut chosen = None;
+        let mut chosen_theme: Option<crate::theme::Theme> = None;
+        gtk::section(ui, &tr("Theme"), |ui| {
+            let names: Vec<String> = themes.iter().map(|t| t.name.clone()).collect();
+            let mut i = themes.iter().position(|t| t.id == self.prefs.theme).unwrap_or(0);
+            gtk::split_row(ui, 220.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Theme"))); }, |ui| {
+                if gtk::combo(ui, "theme", &mut i, &names, 220.0) {
+                    chosen = Some(i);
+                }
+            });
+        });
+        // Skins: make one from the current theme, bring one, give one away.
+        let cur = themes.iter().find(|t| t.id == self.prefs.theme).cloned().unwrap_or_default();
+        let is_skin = cur.id.starts_with("skin:");
+        let (mut create, mut import, mut export, mut delete) = (false, false, false, false);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            create = gtk::button(ui, self.icons.get("edit"), &tr(if is_skin { "Edit skin..." } else { "Create skin..." }), true).clicked();
+            import = gtk::button(ui, self.icons.get("open"), &tr("Import..."), true).clicked();
+            export = gtk::button(ui, self.icons.get("save-as"), &tr("Export..."), true).clicked();
+            delete = gtk::button(ui, self.icons.get("delete"), &tr("Delete"), is_skin).clicked();
+        });
+        ui.add_space(6.0);
+        if create {
+            let mut t = cur.clone();
+            if !is_skin {
+                t.name = format!("{} ({})", cur.name, tr("mine"));
+                t.author = String::new();
+            }
+            self.dialogs.open_skin_editor(t);
+        }
+        if import {
+            if let Some(p) = rfd::FileDialog::new().set_title(tr("Import...")).add_filter("Comix", &[crate::theme::SKIN_EXT]).pick_file() {
+                match crate::theme::import_skin(&p) {
+                    Some(t) => chosen_theme = Some(t),
+                    None => self.set_message(fmt1("%s is not a skin of Comix.", &p.display())),
+                }
+            }
+        }
+        if export {
+            let stem = crate::theme::file_stem_for(&cur.name);
+            if let Some(p) = rfd::FileDialog::new().set_title(tr("Export...")).set_file_name(format!("{stem}.{}", crate::theme::SKIN_EXT)).add_filter("Comix", &[crate::theme::SKIN_EXT]).save_file() {
+                let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                let mut t = cur.clone();
+                t.name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(t.name);
+                if let Err(e) = crate::theme::save_skin(&t, &dir) {
+                    self.set_message(format!("{}: {e}", fmt1("Could not save %s", &p.display())));
+                }
+            }
+        }
+        if delete && is_skin {
+            let path = crate::theme::skins_dir().join(format!("{}.{}", cur.id.trim_start_matches("skin:"), crate::theme::SKIN_EXT));
+            let _ = trash::delete(&path);
+            chosen_theme = Some(crate::theme::Theme::default());
+        }
+        if let Some(i) = chosen {
+            chosen_theme = Some(themes[i].clone());
+        }
+        if let Some(t) = chosen_theme {
+            self.prefs.theme = t.id.clone();
+            // Each theme brings its own background for the pages.
+            let v = t.look.viewer_bg;
+            self.prefs.bg_colour = (v.r() as u16 * 257, v.g() as u16 * 257, v.b() as u16 * 257);
+            crate::theme::apply(ui.ctx(), &t);
+            self.draw_image(false, false);
+        }
         gtk::section(ui, &tr("Background"), |ui| {
             let mut c = self.prefs.bg_rgb8();
             let (mut changed, mut picked) = (false, false);
@@ -708,10 +820,8 @@ impl App {
             }
             redraw |= check_tip(ui, &mut self.prefs.stretch, "Stretch small images.", "Stretch images to a size that is larger than their original size if the current zoom mode requests it. If this preference is unset, images are never scaled to be larger than their original size.");
         });
-        gtk::section(ui, &tr("Animations"), |ui| {
+        gtk::section(ui, &tr("Images"), |ui| {
             redraw |= check_tip(ui, &mut self.prefs.animation, "Play animated images.", "Play animated GIF, WebP and PNG images. Otherwise only their first frame is shown.");
-        });
-        gtk::section(ui, &tr("Transparency"), |ui| {
             redraw |= check_tip(ui, &mut self.prefs.checkered_bg_for_transparent_images, "Use checkered background for transparent images.", "Use a grey checkered background for transparent images. If this preference is unset, the background is plain white instead.");
         });
         if redraw {
@@ -880,7 +990,7 @@ impl App {
         let mut close = false;
         // Tall enough for the longest page (ComicInfo can have many rows).
         let rows = pages.iter().map(|p| p.secondary.len() + if p.wrap.is_empty() { 0 } else { 4 }).max().unwrap_or(0);
-        let h = (148.0 + 23.0 * rows as f32 + 110.0).max(390.0);
+        let h = (148.0 + 23.0 * rows as f32 + 110.0 + (gtk::font_size() - 13.0) * 8.0 + gtk::look().shadow).max(390.0);
         close |= window(ctx, "props", &tr("Properties"), vec2(620.0, h), false, |ui| {
             let mut c = false;
             with_actions(
@@ -899,7 +1009,10 @@ impl App {
                             ui.painter().image(tx.id(), Rect::from_min_size(r.min, sz), UV, Color32::WHITE);
                         }
                         let cx = ui.ctx().clone();
-                        let ir = Rect::from_min_max(pos2(r.left() + tw, r.top()), pos2(r.right(), r.top() + 130.0));
+                        // Tall enough for its lines in the font of the theme.
+                        let lh = gtk::font_size() * 1.25 + 5.0;
+                        let need = 22.0 + lh + 6.0 + pg.main.len() as f32 * lh + gtk::look().shadow + 4.0;
+                        let ir = Rect::from_min_max(pos2(r.left() + tw, r.top()), pos2(r.right(), r.top() + need.max(130.0)));
                         gtk::info_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(ir)), ir.size(), |ui| {
                             gtk::bold_label(ui, &gtk::ellipsize_middle(&cx, &pg.name, &gtk::font_bold(), ir.width() - 24.0));
                             ui.add_space(6.0);
@@ -908,18 +1021,18 @@ impl App {
                             }
                         });
                         let lw = pg.secondary.iter().map(|s| gtk::text_width(ui, &format!("{}:", s.0), gtk::font_bold())).fold(0.0, f32::max);
-                        let mut y = r.top() + 148.0;
+                        let mut y = ir.bottom() + 18.0;
                         for (d, v) in &pg.secondary {
                             let pa = ui.painter();
-                            pa.text(pos2(r.left() + lw, y), Align2::RIGHT_TOP, format!("{d}:"), gtk::font_bold(), FG);
+                            pa.text(pos2(r.left() + lw, y), Align2::RIGHT_TOP, format!("{d}:"), gtk::font_bold(), fg());
                             let v = gtk::ellipsize_middle(&cx, v, &gtk::font(), r.width() - lw - 10.0);
-                            pa.text(pos2(r.left() + lw + 10.0, y), Align2::LEFT_TOP, v, gtk::font(), FG);
+                            pa.text(pos2(r.left() + lw + 10.0, y), Align2::LEFT_TOP, v, gtk::font(), fg());
                             y += 23.0;
                         }
                         if !pg.wrap.is_empty() {
-                            let g = cx.fonts_mut(|f| f.layout(pg.wrap.clone(), gtk::font(), FG, r.width()));
+                            let g = cx.fonts_mut(|f| f.layout(pg.wrap.clone(), gtk::font(), fg(), r.width()));
                             let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.left(), y + 4.0), r.max));
-                            clip.galley(pos2(r.left(), y + 4.0), g, FG);
+                            clip.galley(pos2(r.left(), y + 4.0), g, fg());
                         }
                     })
                 },
@@ -945,9 +1058,9 @@ impl App {
                 |ui| {
                     gtk::notebook(ui, "comments", &tabs, &mut tab, |ui, t| {
                         let r = ui.max_rect().shrink(8.0);
-                        let g = ui.painter().layout(pages[t].1.clone(), gtk::font_mono(), gtk::TEXT, r.width() - gtk::SCROLLBAR_W - 14.0);
+                        let g = ui.painter().layout(pages[t].1.clone(), gtk::font_mono(), gtk::text_col(), r.width() - gtk::SCROLLBAR_W - 14.0);
                         let h = g.size().y + 16.0;
-                        scrolled(ui, Id::unique(("comment", t)), r, gtk::BASE, h, 45.0, |ui, cr| {
+                        scrolled(ui, Id::unique(("comment", t)), r, gtk::base(), h, 45.0, |ui, cr| {
                             // Selectable, so text can be copied.
                             let l = egui::Label::new(g).selectable(true);
                             ui.put(Rect::from_min_size(cr.min + vec2(6.0, 6.0), vec2(cr.width() - 12.0, h - 16.0)), |ui: &mut Ui| {
@@ -1003,7 +1116,7 @@ impl App {
                         let on = i != 1 || !e.autocontrast;
                         ui.horizontal(|ui| {
                             let (lr, _) = ui.allocate_exact_size(vec2(lw, 24.0), Sense::hover());
-                            gtk::text(ui.painter(), lr.right_center(), Align2::RIGHT_CENTER, &format!("{l}:"), gtk::font(), FG, on);
+                            gtk::text(ui.painter(), lr.right_center(), Align2::RIGHT_CENTER, &format!("{l}:"), gtk::font(), fg(), on);
                             let mut d = (*v as f64) - 1.0;
                             let w = r.width() - lw - 12.0;
                             let (ch, end) = gtk::hscale(ui, &format!("enh{i}"), &mut d, -1.0, 1.0, w, Some(2), on);
@@ -1192,8 +1305,8 @@ impl App {
                     let pw = 80.0;
                     let head = Rect::from_min_size(r.min, vec2(r.width(), 24.0));
                     gtk::button_bg(ui.painter(), head, gtk::BtnState { sensitive: true, ..Default::default() }, 0.0);
-                    ui.painter().text(head.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, tr("Name"), gtk::font(), FG);
-                    ui.painter().text(pos2(head.right() - pw - 15.0, head.center().y), Align2::LEFT_CENTER, tr("Page"), gtk::font(), FG);
+                    ui.painter().text(head.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, tr("Name"), gtk::font(), fg());
+                    ui.painter().text(pos2(head.right() - pw - 15.0, head.center().y), Align2::LEFT_CENTER, tr("Page"), gtk::font(), fg());
                     let body = Rect::from_min_max(pos2(r.left(), head.bottom()), pos2(r.right(), r.bottom() - 34.0));
                     // The note of the selected bookmark, below the list.
                     let nr = Rect::from_min_max(pos2(r.left(), r.bottom() - 26.0), r.max);
@@ -1211,7 +1324,7 @@ impl App {
                         }
                     }
                     let rh = 24.0;
-                    scrolled(ui, Id::unique("bm-list"), body, gtk::BASE, list.len() as f32 * rh, 48.0, |ui, cr| {
+                    scrolled(ui, Id::unique("bm-list"), body, gtk::base(), list.len() as f32 * rh, 48.0, |ui, cr| {
                         for (i, b) in list.iter().enumerate() {
                             let row = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
                             if ui.interact(row, Id::unique(("bm", i)), Sense::click()).clicked() {
@@ -1219,7 +1332,7 @@ impl App {
                             }
                             let on = sel == Some(i);
                             list_row_bg(ui, row, i, on);
-                            let fg = if on { gtk::SEL_FG } else { FG };
+                            let fg = if on { gtk::sel_fg() } else { fg() };
                             let ic = if b.archive_type.is_some() { "comix-archive" } else { "comix-image" };
                             if let Some(t) = self.icons.get(ic) {
                                 ui.painter().image(t.id(), Rect::from_min_size(row.min + vec2(6.0, 4.0), vec2(16.0, 16.0)), UV, Color32::WHITE);
@@ -1365,10 +1478,10 @@ impl App {
         }
         let mut y = r.top() + 272.0;
         let mut line = |s: &str, f: egui::FontId, gap: f32| {
-            let mut job = egui::text::LayoutJob::simple(s.to_string(), f, FG, r.width() - 24.0);
+            let mut job = egui::text::LayoutJob::simple(s.to_string(), f, fg(), r.width() - 24.0);
             job.halign = egui::Align::Center;
             let g = ui.painter().layout_job(job);
-            ui.painter().galley(pos2(r.center().x, y), g.clone(), FG);
+            ui.painter().galley(pos2(r.center().x, y), g.clone(), fg());
             y += g.size().y + gap;
         };
         line(&tr("Comix is an image viewer specifically designed to handle comic books."), gtk::font(), 4.0);
@@ -1392,7 +1505,7 @@ impl App {
                 ui,
                 |ui| {
                     let w = ui.max_rect().width();
-                    gtk::styled_label(ui, &tr("Cleanup thumbnails"), gtk::font_sized(15.6, true), FG, true);
+                    gtk::styled_label(ui, &tr("Cleanup thumbnails"), gtk::font_sized(15.6, true), fg(), true);
                     ui.add_space(4.0);
                     let r = ui.max_rect();
                     gtk::hsep(ui.painter(), r.left(), r.right(), ui.cursor().top());
@@ -1468,18 +1581,18 @@ fn bold_rows(ui: &mut Ui, rows: &[(String, String)]) {
     let lw = rows.iter().map(|r| gtk::text_width(ui, &format!("{}:", r.0), gtk::font_bold())).fold(0.0, f32::max);
     for (d, v) in rows {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        ui.painter().text(pos2(r.left() + lw, r.center().y), Align2::RIGHT_CENTER, format!("{d}:"), gtk::font_bold(), FG);
+        ui.painter().text(pos2(r.left() + lw, r.center().y), Align2::RIGHT_CENTER, format!("{d}:"), gtk::font_bold(), fg());
         let v = gtk::ellipsize_middle(&ui.ctx().clone(), v, &gtk::font(), r.width() - lw - 10.0);
-        ui.painter().text(pos2(r.left() + lw + 10.0, r.center().y), Align2::LEFT_CENTER, v, gtk::font(), FG);
+        ui.painter().text(pos2(r.left() + lw + 10.0, r.center().y), Align2::LEFT_CENTER, v, gtk::font(), fg());
     }
 }
 
 /// Row background with GTK's "rules hint" stripes.
 pub fn list_row_bg(ui: &Ui, row: Rect, i: usize, selected: bool) {
     if selected {
-        gtk::grad_rect(ui.painter(), row, 0.0, shade(gtk::SEL_BG, 1.04), shade(gtk::SEL_BG, 0.94));
+        gtk::row_selected_bg(ui.painter(), row);
     } else if i % 2 == 1 {
-        gtk::fill(ui.painter(), row, BG);
+        gtk::fill(ui.painter(), row, bg());
     }
 }
 
@@ -1509,7 +1622,12 @@ fn spin_row(ui: &mut Ui, label: &str, tip: &str, v: &mut f64, min: f64, max: f64
 
 /// gtk.ColorButton with a colour picker popup.
 fn color_button(ui: &mut Ui, c: &mut [u8; 3]) -> bool {
-    let id = Id::unique("color-button");
+    color_button_id(ui, "bg", c)
+}
+
+/// A colour button with its own popup (several in one window).
+fn color_button_id(ui: &mut Ui, salt: &str, c: &mut [u8; 3]) -> bool {
+    let id = Id::unique(("color-button", salt));
     let (r, resp) = ui.allocate_exact_size(vec2(78.0, 27.0), Sense::click());
     let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     gtk::button_bg(ui.painter(), r, gtk::BtnState { hover: resp.hovered(), pressed: open, sensitive: true, ..Default::default() }, 3.0);
@@ -1523,7 +1641,7 @@ fn color_button(ui: &mut Ui, c: &mut [u8; 3]) -> bool {
     if open {
         let ctx = ui.ctx().clone();
         let a = egui::Area::new(id.with("area")).order(egui::Order::Foreground).pivot(Align2::RIGHT_TOP).fixed_pos(r.right_bottom()).show(&ctx, |ui| {
-            egui::Frame::NONE.fill(BG).stroke(egui::Stroke::new(1.0, shade(BG, 0.55))).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::NONE.fill(bg()).stroke(egui::Stroke::new(1.0, shade(bg(), 0.55))).inner_margin(8.0).show(ui, |ui| {
                 ui.spacing_mut().slider_width = 220.0;
                 let mut col = Color32::from_rgb(c[0], c[1], c[2]);
                 if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
@@ -1572,11 +1690,11 @@ fn credits_page(ui: &mut Ui) {
     ];
     let r = ui.max_rect().shrink(5.0);
     let rh = 23.0;
-    scrolled(ui, Id::unique("credits"), r, BG, people.len() as f32 * rh + 10.0, 46.0, |ui, cr| {
+    scrolled(ui, Id::unique("credits"), r, bg(), people.len() as f32 * rh + 10.0, 46.0, |ui, cr| {
         for (i, (n, d)) in people.iter().enumerate() {
             let y = cr.top() + 8.0 + i as f32 * rh;
-            ui.painter().text(pos2(cr.left() + 185.0, y), Align2::RIGHT_TOP, format!("{n}:"), gtk::font_bold(), FG);
-            ui.painter().text(pos2(cr.left() + 195.0, y), Align2::LEFT_TOP, tr(d), gtk::font(), FG);
+            ui.painter().text(pos2(cr.left() + 185.0, y), Align2::RIGHT_TOP, format!("{n}:"), gtk::font_bold(), fg());
+            ui.painter().text(pos2(cr.left() + 195.0, y), Align2::LEFT_TOP, tr(d), gtk::font(), fg());
         }
     });
 }
@@ -1636,7 +1754,7 @@ fn edit_images(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
     let cols = (((r.width() - gtk::SCROLLBAR_W) / cell.x) as usize).max(1);
     let rows = st.images.len().div_ceil(cols);
     let mut drop_at = None;
-    scrolled(ui, Id::unique("edit-images"), r, gtk::BASE, rows as f32 * cell.y + 6.0, 60.0, |ui, cr| {
+    scrolled(ui, Id::unique("edit-images"), r, gtk::base(), rows as f32 * cell.y + 6.0, 60.0, |ui, cr| {
         let ptr = ui.ctx().pointer_hover_pos();
         for i in 0..st.images.len() {
             let c = Rect::from_min_size(cr.min + vec2((i % cols) as f32 * cell.x + 3.0, (i / cols) as f32 * cell.y + 3.0), cell);
@@ -1694,12 +1812,12 @@ fn edit_images(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
 
 fn edit_others(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
     let full = ui.max_rect();
-    let note = ui.painter().layout(tr("Please note that the only files that are automatically added to this list are those files in archives that Comix recognizes as comments."), gtk::font(), FG, full.width() - 20.0);
+    let note = ui.painter().layout(tr("Please note that the only files that are automatically added to this list are those files in archives that Comix recognizes as comments."), gtk::font(), fg(), full.width() - 20.0);
     let nh = note.size().y + 20.0;
-    ui.painter().galley(pos2(full.left() + 10.0, full.bottom() - nh + 10.0), note, FG);
+    ui.painter().galley(pos2(full.left() + 10.0, full.bottom() - nh + 10.0), note, fg());
     let r = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - nh));
     let rh = 23.0;
-    scrolled(ui, Id::unique("edit-others"), r, gtk::BASE, st.others.len() as f32 * rh, 46.0, |ui, cr| {
+    scrolled(ui, Id::unique("edit-others"), r, gtk::base(), st.others.len() as f32 * rh, 46.0, |ui, cr| {
         for i in 0..st.others.len() {
             let row = Rect::from_min_size(cr.min + vec2(0.0, i as f32 * rh), vec2(cr.width(), rh));
             let resp = ui.interact(row, Id::unique(("edit-oth", i)), Sense::click());
@@ -1711,7 +1829,7 @@ fn edit_others(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
             }
             let on = st.sel_other == Some(i);
             list_row_bg(ui, row, i, on);
-            let fg = if on { gtk::SEL_FG } else { FG };
+            let fg = if on { gtk::sel_fg() } else { fg() };
             ui.painter().text(row.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, st.others[i].display_name(), gtk::font(), fg);
             ui.painter().text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, format!("{:.1} KiB", st.others[i].size() as f64 / 1024.0), gtk::font(), fg);
         }
@@ -1727,4 +1845,132 @@ fn edit_others(ui: &mut Ui, st: &mut EditState, icons: &Icons) {
 /// Bring a secondary window to the front.
 pub fn focus_window(ctx: &Context, name: &str) {
     ctx.send_viewport_cmd_to(ViewportId::from_hash_of(("comix", name)), ViewportCommand::Focus);
+}
+
+impl App {
+    /// The skin editor: every change is seen at once in all of Comix.
+    fn dlg_skin(&mut self, ctx: &Context) {
+        use crate::theme::{Fonts, Style};
+        let Some((mut t, before)) = self.dialogs.skin.take() else { return };
+        let (mut save, mut cancel) = (false, false);
+        let icons = self.icons.clone();
+        let named = !t.name.trim().is_empty();
+        let closed = window(ctx, "skin", &tr("Skin editor"), vec2(860.0, 560.0), false, |ui| {
+            with_actions(
+                ui,
+                |ui| {
+                    let r = ui.max_rect();
+                    let left = Rect::from_min_max(r.min, pos2(r.left() + 400.0, r.bottom()));
+                    let right = Rect::from_min_max(pos2(left.right() + 24.0, r.top()), r.max);
+                    let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
+                    lu.set_clip_rect(left);
+                    gtk::section(&mut lu, &tr("Skin"), |ui| {
+                        gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Name"))); }, |ui| { let _ = gtk::entry(ui, "skin-name", &mut t.name, 230.0); });
+                        gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Author"))); }, |ui| { let _ = gtk::entry(ui, "skin-author", &mut t.author, 230.0); });
+                    });
+                    gtk::section(&mut lu, &tr("Style"), |ui| {
+                        let styles = [tr("GTK+ 2 (Clearlooks)"), tr("Flat"), tr("Comic book")];
+                        let mut s = match t.look.style { Style::Gtk => 0, Style::Flat => 1, Style::Comic => 2 };
+                        gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Drawing"))); }, |ui| {
+                            if gtk::combo(ui, "skin-style", &mut s, &styles, 230.0) {
+                                t.look.style = [Style::Gtk, Style::Flat, Style::Comic][s];
+                            }
+                        });
+                        let fonts = ["DejaVu Sans".to_string(), "Inter".to_string(), tr("Comic Neue and Bangers")];
+                        let mut f = match t.fonts { Fonts::Dejavu => 0, Fonts::Inter => 1, Fonts::Comic => 2 };
+                        gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Typeface"))); }, |ui| {
+                            if gtk::combo(ui, "skin-fonts", &mut f, &fonts, 230.0) {
+                                t.fonts = [Fonts::Dejavu, Fonts::Inter, Fonts::Comic][f];
+                            }
+                        });
+                        let sets = ["tango", "linea", "vineta"];
+                        let set_names = ["Tango".to_string(), tr("Line"), tr("Comic book")];
+                        let mut k = sets.iter().position(|x| *x == crate::icons::set_of(&t)).unwrap_or(0);
+                        gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr("Icons"))); }, |ui| {
+                            if gtk::combo(ui, "skin-icons", &mut k, &set_names, 230.0) {
+                                t.icons = sets[k].to_string();
+                            }
+                        });
+                    });
+                    gtk::section(&mut lu, &tr("Shape"), |ui| {
+                        let rows: [(&str, f32, f32, usize); 5] = [("Corners", 0.0, 12.0, 0), ("Line width", 1.0, 4.0, 1), ("Relief", 0.0, 1.5, 2), ("Shadow", 0.0, 8.0, 3), ("Text size", 10.0, 20.0, 4)];
+                        for (label, lo, hi, which) in rows {
+                            let l = &mut t.look;
+                            let v: &mut f32 = match which { 0 => &mut l.radius, 1 => &mut l.line, 2 => &mut l.depth, 3 => &mut l.shadow, _ => &mut l.font_size };
+                            let mut d = *v as f64;
+                            gtk::split_row(ui, 230.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr(label))); }, |ui| {
+                                if gtk::hscale(ui, &format!("skin-{which}"), &mut d, lo as f64, hi as f64, 230.0, Some(1), true).0 {
+                                    *v = d as f32;
+                                }
+                            });
+                        }
+                        let _ = gtk::check(ui, &mut t.look.halftone, &tr("Halftone dots"), true);
+                    });
+                    let mut ru = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)));
+                    ru.set_clip_rect(right);
+                    gtk::section(&mut ru, &tr("Colours"), |ui| {
+                        let l = &mut t.look;
+                        let mut cols: [(&str, &mut Color32); 13] = [
+                            ("Window background", &mut l.bg),
+                            ("Text", &mut l.fg),
+                            ("Fields", &mut l.base),
+                            ("Text in fields", &mut l.text),
+                            ("Selection", &mut l.sel_bg),
+                            ("Text in selection", &mut l.sel_fg),
+                            ("Lines", &mut l.ink),
+                            ("Accent", &mut l.accent),
+                            ("Text on accent", &mut l.accent_fg),
+                            ("Information box", &mut l.info_bg),
+                            ("Border of the box", &mut l.info_border),
+                            ("Tooltips", &mut l.tooltip_bg),
+                            ("Behind the pages", &mut l.viewer_bg),
+                        ];
+                        for (i, (label, col)) in cols.iter_mut().enumerate() {
+                            let mut rgb = [col.r(), col.g(), col.b()];
+                            gtk::split_row(ui, 80.0, |ui| { let _ = gtk::label(ui, &format!("{}:", tr(label))); }, |ui| {
+                                if color_button_id(ui, &format!("skin-col-{i}"), &mut rgb) {
+                                    **col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                }
+                            });
+                        }
+                    });
+                },
+                |_| {},
+                |ui| {
+                    save = gtk::button(ui, icons.get("save-as"), &tr("Save skin"), named).clicked();
+                    cancel = gtk::button(ui, icons.get("stop"), &tr("Cancel"), true).clicked();
+                },
+            );
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                cancel = true;
+            }
+        });
+        t.look.sanitize();
+        // Seen at once everywhere.
+        let shown = crate::theme::current();
+        if t.look != shown.look || t.fonts != shown.fonts || t.icons != shown.icons {
+            crate::theme::apply(ctx, &t);
+            self.draw_image(false, false);
+        }
+        if save {
+            match crate::theme::save_skin(&t, &crate::theme::skins_dir()).ok().and_then(|p| crate::theme::load_skin(&p)) {
+                Some(saved) => {
+                    self.prefs.theme = saved.id.clone();
+                    let v = saved.look.viewer_bg;
+                    self.prefs.bg_colour = (v.r() as u16 * 257, v.g() as u16 * 257, v.b() as u16 * 257);
+                    crate::theme::apply(ctx, &saved);
+                    self.draw_image(false, false);
+                }
+                None => {
+                    self.set_message(fmt1("Could not save %s", &t.name));
+                    self.dialogs.skin = Some((t, before));
+                }
+            }
+        } else if cancel || closed {
+            crate::theme::apply(ctx, &before);
+            self.draw_image(false, false);
+        } else {
+            self.dialogs.skin = Some((t, before));
+        }
+    }
 }

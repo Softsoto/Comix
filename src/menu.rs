@@ -1,8 +1,8 @@
 //! menu.rs - GTK2-style menus (menubar dropdowns, popups and submenus).
 
-use egui::{pos2, vec2, Align2, Color32, Context, CornerRadius, Id, Pos2, Rect, Sense};
+use egui::{pos2, vec2, Align2, Color32, Context, Id, Pos2, Rect, Sense};
 
-use crate::gtk::{self, shade, BG, FG, SEL_FG};
+use crate::gtk::{self, fg, sel_fg};
 use crate::icons::Icons;
 
 /// Every action Comix can perform from menus, toolbar or keyboard.
@@ -373,10 +373,11 @@ pub fn show_popup(ctx: &Context, id: Id, pos: Pos2, items: &[Item], icons: &Icon
         let open_idx = st.sub_open.get(level).copied();
         let area = egui::Area::new(id.with(("menu", level))).order(egui::Order::Foreground).fixed_pos(p).constrain(false);
         let r = area.show(ctx, |ui| {
-            let (mr, _) = ui.allocate_exact_size(size, Sense::click());
+            let l = gtk::look();
+            let extra = if l.style == crate::theme::Style::Comic { l.shadow } else { 0.0 };
+            let (mr, _) = ui.allocate_exact_size(size + vec2(extra, extra), Sense::click());
             let pa = ui.painter();
-            pa.rect_filled(mr, CornerRadius::ZERO, shade(BG, 1.04));
-            gtk::border(pa, mr, 0.0, shade(BG, 0.55));
+            let mr = gtk::popup_bg(pa, mr);
             let mut y = mr.top() + 3.0;
             for (i, it) in level_items.iter().enumerate() {
                 let h = item_h(it);
@@ -395,7 +396,7 @@ pub fn show_popup(ctx: &Context, id: Id, pos: Pos2, items: &[Item], icons: &Icon
                         if hot {
                             gtk::selected_bg(pa, ir, 2.0);
                         }
-                        let fg = if hot { SEL_FG } else { FG };
+                        let fg = if hot { sel_fg() } else { fg() };
                         let lr = Rect::from_min_size(pos2(ir.left() + 4.0, ir.center().y - 8.0), vec2(16.0, 16.0));
                         match kind {
                             Kind::Check(on) => gtk::check_box(pa, lr.shrink(1.5), *on, *sensitive, false),
@@ -426,7 +427,7 @@ pub fn show_popup(ctx: &Context, id: Id, pos: Pos2, items: &[Item], icons: &Icon
                         if hot {
                             gtk::selected_bg(pa, ir, 2.0);
                         }
-                        let fg = if hot { SEL_FG } else { FG };
+                        let fg = if hot { sel_fg() } else { fg() };
                         if let Some(t) = icon.and_then(|n| icons.get(n)) {
                             let lr = Rect::from_min_size(pos2(ir.left() + 4.0, ir.center().y - 8.0), vec2(16.0, 16.0));
                             pa.image(t.id(), lr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);

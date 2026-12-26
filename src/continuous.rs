@@ -337,7 +337,7 @@ impl App {
         }
         let [r, g, b] = self.bg_colour;
         let p = ui.painter_at(area);
-        gtk::fill(&p, area, Color32::from_rgb(r, g, b));
+        gtk::viewer_bg(&p, area, Color32::from_rgb(r, g, b));
         let base = snap(area.min, ppp);
         let mut widest: f32 = 0.0;
         let mut wanted = Vec::new();

@@ -122,6 +122,8 @@ pub struct Prefs {
     pub temp_dir: String,
     pub single_instance: bool,
     pub minimize_to_tray: bool,
+    /// Theme or skin ("clearlooks", "vineta", "skin:<name>"...).
+    pub theme: String,
 }
 
 impl Default for Prefs {
@@ -205,6 +207,7 @@ impl Default for Prefs {
             temp_dir: String::new(),
             single_instance: false,
             minimize_to_tray: false,
+            theme: crate::theme::DEFAULT_ID.into(),
         }
     }
 }

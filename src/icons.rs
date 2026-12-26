@@ -1,4 +1,4 @@
-﻿//! icons.rs - Stock and Comix icons (Comix artwork + Tango, as in 2009).
+//! icons.rs - Stock and Comix icons (Comix artwork + Tango, as in 2009).
 
 use std::collections::HashMap;
 
@@ -72,6 +72,8 @@ const ICONS: &[(&str, &[u8])] = &[
 
 pub struct Icons {
     map: HashMap<&'static str, TextureHandle>,
+    /// What the icons were made for (see `key_for`).
+    pub key: String,
 }
 
 pub fn decode_png(bytes: &[u8]) -> Option<ColorImage> {
@@ -81,7 +83,9 @@ pub fn decode_png(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 impl Icons {
+    /// The icons of the current theme.
     pub fn load(ctx: &Context) -> Self {
+        let t = crate::theme::current();
         let mut map = HashMap::new();
         for (name, bytes) in ICONS {
             if let Some(ci) = decode_png(bytes) {
@@ -89,12 +93,35 @@ impl Icons {
                 map.insert(*name, tex);
             }
         }
-        Icons { map }
+        // Drawn sets replace the Tango icons they have (sharp at any scale;
+        // mipmaps keep them clean when shown smaller).
+        let set = set_of(&t);
+        if crate::iconart::SETS.contains(&set) {
+            let px = (32.0 * ctx.pixels_per_point().max(1.0)).round() as u32;
+            let opts = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
+            for name in crate::iconart::names() {
+                if let Some(ci) = crate::iconart::render(name, set, &t.look, px) {
+                    map.insert(name, ctx.load_texture(format!("icon-{set}-{name}"), ci, opts));
+                }
+            }
+        }
+        Icons { map, key: key_for(&t, ctx.pixels_per_point()) }
     }
 
     pub fn get(&self, name: &str) -> Option<&TextureHandle> {
         self.map.get(name)
     }
+}
+
+/// The icon set of a theme ("tango", "linea", "vineta").
+pub fn set_of(t: &crate::theme::Theme) -> &str {
+    if t.icons.is_empty() { crate::iconart::default_set(&t.look) } else { t.icons.as_str() }
+}
+
+/// The icons depend on the set, the colours of the theme and the scale.
+pub fn key_for(t: &crate::theme::Theme, ppp: f32) -> String {
+    let l = &t.look;
+    format!("{}|{:?}|{:?}|{:?}|{}", set_of(t), l.fg, l.base, l.accent, ppp.max(1.0))
 }
 
 /// The application icon for the OS window.

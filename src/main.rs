@@ -18,6 +18,7 @@ mod dialogs;
 mod filehandler;
 mod gtk;
 mod i18n;
+mod iconart;
 mod icons;
 mod imageops;
 mod library;
@@ -26,6 +27,7 @@ mod menu;
 mod openwith;
 mod prefs;
 mod secrets;
+mod theme;
 mod comicinfo;
 mod instance;
 #[cfg(windows)]
@@ -39,9 +41,8 @@ mod tests_52;
 mod thumbnail;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use egui::{vec2, Color32, FontData, FontDefinitions, FontFamily};
+use egui::vec2;
 
 const HELP: &str = "Usage:
   comix [OPTION...] [PATH]
@@ -53,66 +54,18 @@ Options:
   -f, --fullscreen        Start the application in fullscreen mode.
   -l, --library           Show the library on startup.";
 
-/// Fonts of the operating system used for glyphs DejaVu lacks (CJK).
-fn system_cjk_fonts() -> Vec<PathBuf> {
-    let c: &[&str] = if cfg!(windows) {
-        &["msyh.ttc", "msgothic.ttc", "malgun.ttf"]
-    } else {
-        &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        ]
-    };
-    let dir = if cfg!(windows) { PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts") } else { PathBuf::new() };
-    c.iter().map(|f| dir.join(f)).filter(|p| p.is_file()).collect()
-}
-
 fn setup_style(ctx: &egui::Context) {
-    let mut f = FontDefinitions::default();
-    let fonts: [(&str, &'static [u8]); 4] = [
-        ("dejavu", include_bytes!("../assets/fonts/DejaVuSans.ttf")),
-        ("dejavu-bold", include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf")),
-        ("dejavu-italic", include_bytes!("../assets/fonts/DejaVuSans-Oblique.ttf")),
-        ("dejavu-mono", include_bytes!("../assets/fonts/DejaVuSansMono.ttf")),
-    ];
-    for (n, d) in fonts {
-        f.font_data.insert(n.into(), Arc::new(FontData::from_static(d)));
-    }
-    let mut fallback = vec!["dejavu".to_string()];
-    for (i, p) in system_cjk_fonts().into_iter().enumerate() {
-        if let Ok(d) = std::fs::read(p) {
-            f.font_data.insert(format!("cjk{i}"), Arc::new(FontData::from_owned(d)));
-            fallback.push(format!("cjk{i}"));
-        }
-    }
-    for (fam, main) in [
-        (FontFamily::Proportional, "dejavu"),
-        (FontFamily::Name("Bold".into()), "dejavu-bold"),
-        (FontFamily::Name("Italic".into()), "dejavu-italic"),
-        (FontFamily::Monospace, "dejavu-mono"),
-    ] {
-        let mut v = vec![main.to_string()];
-        v.extend(fallback.iter().filter(|x| *x != main).cloned());
-        f.families.insert(fam, v);
-    }
-    ctx.set_fonts(f);
     ctx.set_theme(egui::Theme::Light);
     // Ctrl+plus/minus/0 belong to Comix (zoom of the page), not to egui.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.all_styles_mut(|s| {
-        s.override_font_id = Some(gtk::font());
         s.spacing.item_spacing = vec2(6.0, 4.0);
         let v = &mut s.visuals;
-        v.override_text_color = Some(gtk::FG);
-        v.window_fill = gtk::TOOLTIP_BG;
-        v.window_stroke = egui::Stroke::new(1.0, Color32::BLACK);
         v.popup_shadow = egui::Shadow::NONE;
         v.menu_corner_radius = egui::CornerRadius::ZERO;
-        v.selection.bg_fill = gtk::SEL_BG;
         v.disabled_alpha = 1.0;
     });
+    theme::apply(ctx, &theme::current());
 }
 
 fn main() -> eframe::Result {

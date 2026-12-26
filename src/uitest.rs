@@ -1042,3 +1042,136 @@ fn ui_52_features() {
     d.shot(&prefs, "77-prefs-avanzado");
     d.close(&prefs);
 }
+
+/// Captures of every built-in theme (COMIX_DEMO = folder with .cbz files):
+/// target/ui/tema-<id>-*.png.
+#[test]
+#[ignore]
+fn theme_shots() {
+    let _s = sandbox();
+    let mut books: Vec<PathBuf> = std::fs::read_dir(std::env::var("COMIX_DEMO").unwrap()).unwrap().map(|e| e.unwrap().path()).collect();
+    books.sort();
+    let t = crate::i18n::tr;
+    for th in crate::theme::builtins() {
+        let mut p = es();
+        p.theme = th.id.clone();
+        let v = th.look.viewer_bg;
+        p.bg_colour = (v.r() as u16 * 257, v.g() as u16 * 257, v.b() as u16 * 257);
+        let mut d = Driver::new(p, Some(books[0].clone()), vec2(900.0, 720.0), 1.0);
+        d.settle();
+        d.settle();
+        d.shot(MAIN, &format!("tema-{}-visor", th.id));
+        let ver = d.app.menu_titles()[2].clone();
+        d.click(MAIN, &ver);
+        d.shot(MAIN, &format!("tema-{}-menu", th.id));
+        d.key(MAIN, Key::Escape, Modifiers::NONE);
+        d.act(Act::Preferences);
+        d.shot(&t("Preferences"), &format!("tema-{}-prefs", th.id));
+        d.click(&t("Preferences"), &t("Behaviour"));
+        d.shot(&t("Preferences"), &format!("tema-{}-prefs2", th.id));
+        d.close(&t("Preferences"));
+        d.act(Act::Properties);
+        for _ in 0..4 {
+            d.settle();
+        }
+        d.shot(&t("Properties"), &format!("tema-{}-propiedades", th.id));
+        d.close(&t("Properties"));
+        // A message, and a word in the statusbar.
+        d.app.dialogs.msg = Some(crate::dialogs::Msg::new(
+            "dialog-warning",
+            "No se pudo abrir el archivo".into(),
+            "El archivo está dañado o no es un cómic. Prueba con otro.".into(),
+            crate::dialogs::Buttons::Close,
+            crate::dialogs::MainMsg::Info,
+        ));
+        d.settle();
+        d.shot("Comix", &format!("tema-{}-mensaje", th.id));
+        d.app.dialogs.msg = None;
+        d.app.set_message("Página 2 de 4".into());
+        d.act(Act::NextPage);
+        d.settle();
+        d.app.set_message("Abierto: Little Nemo - El huerto.cbz".into());
+        d.settle();
+        d.shot(MAIN, &format!("tema-{}-aviso", th.id));
+    }
+}
+/// Themes and skins (5.3): choosing a theme, the skin editor seen live,
+/// saving and cancelling, the icons of each theme and the comic pieces.
+#[test]
+fn ui_themes_and_skins() {
+    let dir = sandbox();
+    let t = crate::i18n::tr;
+    let a = dir.path().join("Temas").join("Tomo.cbz");
+    std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+    make_comic(&a, 0, 4);
+    let mut d = Driver::new(es(), Some(a.clone()), vec2(900.0, 720.0), 1.0);
+    d.settle();
+    assert_eq!(crate::theme::current().id, "clearlooks");
+    assert!(d.app.icons.key.starts_with("tango"));
+    // Preferences > Appearance > Theme.
+    d.act(Act::Preferences);
+    let prefs = t("Preferences");
+    assert!(d.has(&prefs, &t("Theme")));
+    d.shot(&prefs, "79-prefs-tema");
+    d.click(&prefs, "Clearlooks");
+    d.click(&prefs, "Viñeta");
+    d.settle();
+    assert_eq!(d.app.prefs.theme, "vineta");
+    assert_eq!(crate::theme::current().id, "vineta");
+    assert_eq!(d.app.prefs.bg_rgb8(), [0x2E, 0x8F, 0xC9], "the theme brings its background");
+    d.settle();
+    assert!(d.app.icons.key.starts_with("vineta"), "comic icons: {}", d.app.icons.key);
+    d.shot(&prefs, "80-prefs-tema-vineta");
+    // A skin made from it: every change is seen at once.
+    d.click(&prefs, &t("Create skin..."));
+    d.settle();
+    assert!(d.app.dialogs.skin_editor_open());
+    let ed = t("Skin editor");
+    d.shot(&ed, "81-editor-pieles");
+    {
+        let s = d.app.dialogs.skin_mut().unwrap();
+        assert_eq!(s.name, format!("Viñeta ({})", t("mine")));
+        s.name = "Prueba UI".into();
+        s.look.accent = Color32::from_rgb(0x10, 0x80, 0x30);
+        s.look.shadow = 5.0;
+    }
+    d.settle();
+    assert_eq!(crate::theme::look().accent, Color32::from_rgb(0x10, 0x80, 0x30), "seen live");
+    d.click(&ed, &t("Save skin"));
+    d.settle();
+    assert!(!d.app.dialogs.skin_editor_open());
+    assert_eq!(d.app.prefs.theme, "skin:Prueba UI");
+    let file = crate::theme::skins_dir().join("Prueba UI.comixskin");
+    assert!(file.is_file());
+    assert_eq!(crate::theme::load_skin(&file).unwrap().look.shadow, 5.0);
+    // Edit it again and cancel: nothing changes.
+    d.click(&prefs, &t("Edit skin..."));
+    d.settle();
+    d.app.dialogs.skin_mut().unwrap().look.bg = Color32::from_rgb(1, 2, 3);
+    d.settle();
+    assert_eq!(crate::theme::look().bg, Color32::from_rgb(1, 2, 3));
+    d.click(&ed, &t("Cancel"));
+    d.settle();
+    assert_eq!(crate::theme::look().bg, crate::theme::find("vineta").look.bg, "Cancel goes back");
+    assert_eq!(crate::theme::current().id, "skin:Prueba UI");
+    d.close(&prefs);
+    // The comic pieces: masthead, stamp, balloon.
+    d.settle();
+    assert!(d.has(MAIN, "COMIX"), "masthead");
+    assert!(d.has(MAIN, &t("HERE")), "stamp on the current page");
+    d.app.set_message("Hola desde un globo".into());
+    d.settle();
+    assert!(d.has(MAIN, "Hola desde un globo"));
+    d.shot(MAIN, "82-vineta-globo");
+    // A modern theme: line icons in the colours of the theme.
+    d.act(Act::Preferences);
+    d.click(&prefs, "Prueba UI");
+    d.click(&prefs, "Moderno oscuro");
+    d.settle();
+    d.settle();
+    assert!(d.app.icons.key.starts_with("linea"));
+    assert!(!d.has(MAIN, "COMIX"), "no masthead outside the comic theme");
+    d.close(&prefs);
+    d.shot(MAIN, "83-moderno-oscuro");
+    let _ = std::fs::remove_file(file);
+}
