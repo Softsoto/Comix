@@ -1,0 +1,16 @@
+name: Proponer una mejora
+description: Una función o un cambio · Feature request
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Qué te gustaría poder hacer
+      description: Cuenta el uso que le darías. Puedes escribir en español o en inglés.
+    validations:
+      required: true
+  - type: textarea
+    id: ahora
+    attributes:
+      label: Cómo lo haces ahora
+      description: Si lo resuelves de otra forma o con otro programa.

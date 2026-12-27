@@ -1,0 +1,41 @@
+name: Reportar un error
+description: Algo no funciona como debería · Something is broken
+labels: [bug]
+body:
+  - type: textarea
+    id: que-pasa
+    attributes:
+      label: Qué pasa
+      description: Qué hiciste, qué esperabas y qué ocurrió. Puedes escribir en español o en inglés.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versión de Comix
+      description: Está en Ayuda > Acerca de.
+      placeholder: 5.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: sistema
+    attributes:
+      label: Sistema
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: formato
+    attributes:
+      label: Formato del archivo
+      description: Si el error ocurre al abrir un cómic.
+      placeholder: CBZ, CBR, CB7, PDF…
+  - type: textarea
+    id: extra
+    attributes:
+      label: Capturas o mensajes de error
+      description: No subas cómics con derechos de autor; basta con decir el formato y cómo se creó el archivo.

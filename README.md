@@ -127,6 +127,10 @@ está en `.github/workflows/linux.yml`, que compila, pasa las pruebas y abre
 Comix en una pantalla virtual en cada cambio. Las pruebas de interfaz no abren
 ventanas ni usan la GPU: dejan capturas en `target/ui`.
 
+## Colaborar
+
+Errores, ideas y cambios: ver [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Créditos y licencia
 
 - [Comix original](https://comix.sourceforge.net/) © 2005-2009 Pontus Ekberg.
