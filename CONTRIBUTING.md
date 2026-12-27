@@ -1,34 +1,37 @@
-# Colaborar con Comix
+# Contributing to Comix
 
-Gracias por querer ayudar. Puedes escribir en español o en inglés.
+**English** · [Español](CONTRIBUTING.es.md)
 
-## Errores e ideas
+Thank you for wanting to help. You can write in English or Spanish.
 
-Usa las plantillas de [Issues](https://github.com/Softsoto/Comix/issues/new/choose).
-No subas cómics con derechos de autor: di el formato y cómo se creó el archivo.
+## Bugs and ideas
 
-## Cambios en el código
+Use the [issue templates](https://github.com/Softsoto/Comix/issues/new/choose).
+Do not upload copyrighted comics: tell us the format and how the file was made.
 
-1. Crea una rama a partir de `main`.
-2. Compila y pasa las pruebas:
+## Code changes
+
+1. Create a branch from `main`.
+2. Build and run the tests:
 
        cargo build --release
        cargo test
 
-   Las pruebas de interfaz no abren ventanas: dejan capturas en `target/ui`.
-   En Linux, los paquetes necesarios están en `.github/workflows/linux.yml`.
-3. Abre un PR que explique qué cambia y por qué. Si cambia la interfaz,
-   incluye una captura.
+   The interface tests open no windows: they leave captures in `target/ui`.
+   The packages Linux needs are in `.github/workflows/linux.yml`.
+3. Open a PR that explains what changes and why. If it changes the interface,
+   include a screenshot.
 
-Ten en cuenta:
+Keep in mind:
 
-- Los temas de época siguen el aspecto del Comix original; los cambios de
-  estilo van en los otros temas o en una piel.
-- Comix es GPL v2 o posterior. No se puede añadir código ni bibliotecas con
-  licencias incompatibles, como UnRAR.
-- Si añades una prueba con archivos, créalos tú o usa obras de dominio público.
+- The period themes follow the look of the original Comix; style changes belong
+  in the other themes or in a skin.
+- Comix is GPL v2 or later. Code and libraries under incompatible licences, such
+  as UnRAR, cannot be added.
+- If you add a test that needs files, make them yourself or use public domain
+  works.
 
-Al enviar un cambio aceptas publicarlo con la licencia del proyecto
+By sending a change you agree to publish it under the project's licence
 ([COPYING](COPYING)).
 
 © 2005-2009 Pontus Ekberg · © 2026 Sebastian Sotomontes

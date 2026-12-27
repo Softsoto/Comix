@@ -1,148 +1,150 @@
 <h1><img src="assets/icons/comix/comix.svg" width="44" align="top" alt=""> Comix 5</h1>
 
-El visor de cómics Comix, reescrito en Rust para que funcione en los equipos
-de hoy. Conserva la interfaz, los iconos y los atajos de la versión 4 de 2009.
+**English** · [Español](README.es.md)
 
-**[Descargar para Windows o Linux](https://github.com/Softsoto/Comix/releases/latest)** · en Windows es portable, no necesita instalación
+The Comix comic book viewer, rewritten in Rust to run on today's computers. It
+keeps the interface, icons and shortcuts of version 4, from 2009.
 
-![Ventana principal](images/visor.png)
+**[Download for Windows or Linux](https://github.com/Softsoto/Comix/releases/latest)** · portable on Windows, nothing to install
 
-## Qué hace
+![Four of the six themes: Clearlooks, Viñeta, Moderno and Moderno oscuro](images/en/themes.png)
 
-- Abre CBZ/ZIP, CBR/RAR, CB7/7z, CBT/tar (también gzip, bzip2 y xz), LHA,
-  PDF y libros de Kindle sin DRM (AZW3/MOBI), además de imágenes sueltas:
-  JPEG, JPEG XL, PNG, GIF, TIFF, WebP y BMP. Los GIF, WebP y PNG animados se
-  mueven.
-- Archivos divididos en partes (`.part1.rar`, `.r00`, `.7z.001`, `.cbz.001`):
-  abras la parte que abras, se lee el cómic entero.
-- Archivos ZIP, 7z, RAR y PDF con contraseña, que puede recordar si se lo
-  pides (en Windows, cifrada con la protección de tu usuario).
-- Modo continuo para webtoons y tiras largas: las páginas van una debajo de
-  otra y se desplazan sin cortes.
-- Perfiles de color de las imágenes (ICC) y escaneos CMYK de imprenta con sus
-  colores reales; las imágenes enormes se ven al 100 % sin reducirse.
-- Los datos de ComicInfo.xml (serie, número, autores, resumen) en Propiedades.
-- Recuerda en qué página dejaste cada cómic y sigue ahí al volver a abrirlo.
-- Pasa al cómic o a la carpeta siguiente, salta de diez en diez páginas, va
-  a una página viendo su miniatura o abre una al azar.
-- Botones atrás y adelante del ratón, doble clic para pantalla completa y
-  gestos en pantallas táctiles (deslizar para pasar, pellizcar para el zoom).
-- Doble página (con la portada sola si quieres y el espacio entre páginas a
-  tu gusto), modo manga, lupa, rotación (también según el tamaño de la
-  página), pantalla completa y presentación.
-- Zoom con `Ctrl` + rueda desde cualquier modo, y modo de tamaño fijo.
-- Ajuste de brillo, contraste, saturación y enfoque, con histograma, e
-  inversión de colores para leer de noche.
-- Atajos de teclado que puedes cambiar, y «Abrir con» para mandar la página a
-  tus programas con las teclas 1 a 9.
-- Copiar la página, guardarla como imagen, imprimirla o mover el archivo a la
-  papelera.
-- Si quieres, una sola ventana: los archivos que abras van a la que ya está
-  abierta. En Windows también puede minimizarse al área de notificación.
-- Biblioteca con portadas, colecciones, búsqueda, orden por nombre, tamaño o
-  fecha, colección «Recientes» y carpetas vigiladas que añaden los cómics
-  nuevos solas.
-- Marcadores con notas, comentarios y editor para reordenar o quitar páginas.
-- 15 idiomas además del inglés, y pantallas de alta densidad.
-- Temas: el Clearlooks de 2009, Industrial y Niebla; Moderno y Moderno oscuro
-  con tipografía Inter e iconos de línea; y Viñeta, que convierte el programa
-  en una revista de cómic (cabecera de portada con el número de página,
-  miniaturas como viñetas, avisos en bocadillos, trama de puntos de imprenta
-  e iconos entintados).
-- Pieles: cualquiera puede crear la suya en Preferencias > Apariencia, con un
-  editor que muestra los cambios al momento, y compartirla como un pequeño
-  archivo `.comixskin`.
+## What it does
 
-## Capturas
+- Opens CBZ/ZIP, CBR/RAR, CB7/7z, CBT/tar (also gzip, bzip2 and xz), LHA, PDF
+  and DRM-free Kindle books (AZW3/MOBI), plus loose images: JPEG, JPEG XL, PNG,
+  GIF, TIFF, WebP and BMP. Animated GIF, WebP and PNG files play.
+- Archives split into parts (`.part1.rar`, `.r00`, `.7z.001`, `.cbz.001`):
+  open any part and the whole comic is read.
+- Password-protected ZIP, 7z, RAR and PDF files. Comix can remember the
+  password if you ask it to (on Windows, encrypted with your user's protection).
+- Continuous mode for webtoons and long strips: pages follow one another and
+  scroll without breaks.
+- Image colour profiles (ICC) and CMYK print scans shown in their real colours;
+  huge images are displayed at 100% without being reduced.
+- ComicInfo.xml data (series, number, authors, summary) in Properties.
+- Remembers the page where you left each comic and continues from there.
+- Goes to the next comic or folder, jumps ten pages at a time, goes to a page
+  while showing its thumbnail, or opens one at random.
+- Mouse back and forward buttons, double click for full screen, and touch
+  gestures (swipe to turn the page, pinch to zoom).
+- Double page (with the cover alone and the gap between pages if you like),
+  manga mode, magnifying lens, rotation (also based on page size), full screen
+  and slideshow.
+- Zoom with `Ctrl` + wheel from any mode, and a fixed size mode.
+- Brightness, contrast, saturation and sharpness, with a histogram, and
+  inverted colours for reading at night.
+- Keyboard shortcuts you can change, and "Open with" to send the page to your
+  own programs with keys 1 to 9.
+- Copy the page, save it as an image, print it, or move the file to the trash.
+- A single window if you prefer: files you open go to the one already running.
+  On Windows it can also be minimised to the notification area.
+- Library with covers, collections, search, sorting by name, size or date, a
+  "Recent" collection, and watched folders that add new comics by themselves.
+- Bookmarks with notes, comments, and an editor to reorder or remove pages.
+- English and 15 more languages, and high-density displays.
+- Themes: Clearlooks, from 2009, Industrial and Niebla; Moderno and Moderno
+  oscuro (dark), with the Inter typeface and line icons; and Viñeta, which turns
+  the program into a comic magazine, with a cover header showing the page
+  number, thumbnails drawn as panels, speech balloons for messages, printing
+  dots and inked icons.
+- Skins: anyone can make their own in Preferences > Appearance, with an editor
+  that shows every change at once, and share it as a small `.comixskin` file.
 
-| Doble página | Lupa |
+## Screenshots
+
+| Double page | Lens |
 | --- | --- |
-| ![Doble página](images/doble.png) | ![Lupa](images/lupa.png) |
+| ![Double page](images/en/double-page.png) | ![Lens](images/en/lens.png) |
 
-| Biblioteca | Editor de archivos |
+| Library | Archive editor |
 | --- | --- |
-| ![Biblioteca](images/biblioteca.png) | ![Editor](images/editar.png) |
+| ![Library](images/en/library.png) | ![Archive editor](images/en/edit.png) |
 
-| Menú Ver | Preferencias | Mejorar la imagen |
+| View menu | Preferences | Enhance image |
 | --- | --- | --- |
-| ![Menú](images/menu.png) | ![Preferencias](images/preferencias.png) | ![Mejorar](images/mejorar.png) |
+| ![View menu](images/en/menu.png) | ![Preferences](images/en/preferences.png) | ![Enhance image](images/en/enhance.png) |
 
-## Atajos
+## Shortcuts
 
-| Tecla | Acción |
+| Key | Action |
 | --- | --- |
-| `Av Pág` / `Re Pág` | Página siguiente / anterior |
-| `Mayús+Av Pág` / `Mayús+Re Pág` | Diez páginas adelante / atrás |
-| `Espacio` | Avanzar siguiendo el orden de lectura |
-| `Ctrl+N` / `Ctrl+P` | Cómic siguiente / anterior de la carpeta |
-| `Ctrl+Mayús+N` / `Ctrl+Mayús+P` | Carpeta siguiente / anterior |
-| `Ctrl+G` · `Ctrl+Mayús+R` | Ir a una página · página al azar |
-| `F` · `D` · `M` · `V` | Pantalla completa · doble página · modo manga · modo continuo |
-| `B` · `W` · `H` · `S` · `A` | Mejor ajuste · ancho · alto · tamaño fijo · zoom manual |
-| `Ctrl` + rueda | Zoom |
-| Botones atrás / adelante del ratón | Página anterior / siguiente |
-| Doble clic | Pantalla completa |
-| `G` · `E` · `Tab` | Lupa · mejorar la imagen · datos de la página |
-| `Ctrl+C` · `Ctrl+Mayús+S` · `Supr` | Copiar la página · guardarla · mover a la papelera |
-| `1` … `9` | Órdenes de «Abrir con» |
-| `Ctrl+O` · `Ctrl+L` · `Ctrl+R` | Abrir · biblioteca · recargar |
+| `Page Down` / `Page Up` | Next / previous page |
+| `Shift+Page Down` / `Shift+Page Up` | Ten pages forward / back |
+| `Space` | Move on in reading order |
+| `Ctrl+N` / `Ctrl+P` | Next / previous comic in the folder |
+| `Ctrl+Shift+N` / `Ctrl+Shift+P` | Next / previous folder |
+| `Ctrl+G` · `Ctrl+Shift+R` | Go to a page · random page |
+| `F` · `D` · `M` · `V` | Full screen · double page · manga mode · continuous mode |
+| `B` · `W` · `H` · `S` · `A` | Best fit · width · height · fixed size · manual zoom |
+| `Ctrl` + wheel | Zoom |
+| Mouse back / forward buttons | Previous / next page |
+| Double click | Full screen |
+| `G` · `E` · `Tab` | Lens · enhance image · page details |
+| `Ctrl+C` · `Ctrl+Shift+S` · `Delete` | Copy the page · save it · move to the trash |
+| `1` … `9` | "Open with" commands |
+| `Ctrl+O` · `Ctrl+L` · `Ctrl+R` | Open · library · reload |
 
-Todos se cambian en Preferencias > Atajos.
+All of them can be changed in Preferences > Shortcuts.
 
 ## Windows
 
-Descarga el ZIP, descomprímelo y abre `comix.exe`. El programa no está firmado,
-así que Windows SmartScreen puede mostrar un aviso la primera vez.
+Download the ZIP, extract it and open `comix.exe`. The program is not signed, so
+Windows SmartScreen may show a warning the first time.
 
-Los RAR se leen con el `tar.exe` incluido en Windows 10 y 11. Si no puede con
-alguno, Comix prueba con WinRAR o 7-Zip cuando están instalados. Los RAR con
-contraseña necesitan WinRAR o 7-Zip.
+RAR files are read with the `tar.exe` included in Windows 10 and 11. If it
+cannot read one, Comix tries WinRAR or 7-Zip when they are installed.
+Password-protected RAR files need WinRAR or 7-Zip.
 
-Los PDF se dibujan con un motor propio en Rust, sin programas externos.
+PDF files are drawn by an engine written in Rust, with no external programs.
 
 ## Linux
 
-Descarga `Comix-5.3.0-linux-x64.tar.gz` (x86-64, glibc 2.35 o posterior:
-Ubuntu 22.04, Debian 12, Fedora 36 o más recientes). Para instalarlo en tu
-usuario, con su entrada en el menú de aplicaciones:
+Download `Comix-5.3.0-linux-x64.tar.gz` (x86-64, glibc 2.35 or later: Ubuntu
+22.04, Debian 12, Fedora 36 or newer). To install it for your user, with its
+entry in the applications menu:
 
     tar xzf Comix-5.3.0-linux-x64.tar.gz
     cd Comix-5.3.0-linux-x64
-    ./install.sh            # ./install.sh --uninstall para quitarlo
+    ./install.sh            # ./install.sh --uninstall to remove it
 
-Funciona con X11 y Wayland. Los RAR necesitan `bsdtar` (paquete
-`libarchive-tools`), `unrar` o `7z`; los RAR con contraseña, `unrar` o `7z`.
+It works with X11 and Wayland. RAR files need `bsdtar` (package
+`libarchive-tools`), `unrar` or `7z`; those with a password, `unrar` or `7z`.
 
-## Línea de órdenes
+So far Linux has been tested automatically, on Ubuntu 22.04 with a virtual
+display. [Reports](https://github.com/Softsoto/Comix/issues) from real desktops
+are welcome.
 
-    comix [-f | --fullscreen] [-l | --library] [RUTA]
+## Command line
 
-## Compilar
+    comix [-f | --fullscreen] [-l | --library] [PATH]
+
+## Building
 
     cargo build --release
     cargo test
 
-En Linux hacen falta además las cabeceras de X11, Wayland y OpenGL; la lista
-está en `.github/workflows/linux.yml`, que compila, pasa las pruebas y abre
-Comix en una pantalla virtual en cada cambio. Las pruebas de interfaz no abren
-ventanas ni usan la GPU: dejan capturas en `target/ui`.
+Linux also needs the X11, Wayland and OpenGL headers; the list is in
+`.github/workflows/linux.yml`. Every change is built and tested on Windows and
+Linux, and opened on a virtual display on Linux. The interface tests open no
+windows and do not use the GPU: they leave captures in `target/ui`.
 
-## Colaborar
+## Contributing
 
-Errores, ideas y cambios: ver [CONTRIBUTING.md](CONTRIBUTING.md).
+Bugs, ideas and changes: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Créditos y licencia
+## Credits and licence
 
-- [Comix original](https://comix.sourceforge.net/) © 2005-2009 Pontus Ekberg.
-  Iconos de Victor Castillejo.
-- Versión 5, en Rust © 2026 Sebastian Sotomontes.
-- Iconos del proyecto Tango y tipografía DejaVu. Tipografías Inter (Rasmus
-  Andersson), Comic Neue (Craig Rozynski y Hrant Papazian) y Bangers (Vernon
-  Adams), con licencia SIL OFL 1.1; sus licencias están en `assets/fonts`.
-  Iconos de los temas Moderno y Viñeta dibujados para Comix. Bibliotecas en
-  `THIRD-PARTY.txt`.
-- Los traductores figuran en Ayuda > Acerca de > Créditos.
-- Las páginas de las capturas son de *Little Nemo in Slumberland*, de Winsor
-  McCay (1905-1906), en dominio público.
+- [Original Comix](https://comix.sourceforge.net/) © 2005-2009 Pontus Ekberg.
+  Icons by Victor Castillejo.
+- Version 5, in Rust © 2026 Sebastian Sotomontes.
+- Icons from the Tango project and the DejaVu typeface. Inter (Rasmus
+  Andersson), Comic Neue (Craig Rozynski and Hrant Papazian) and Bangers (Vernon
+  Adams) typefaces, under the SIL OFL 1.1; their licences are in `assets/fonts`.
+  The icons of the Moderno and Viñeta themes were drawn for Comix. Libraries are
+  listed in `THIRD-PARTY.txt`.
+- Translators are listed in Help > About > Credits.
+- The pages in the screenshots are from *Little Nemo in Slumberland*, by Winsor
+  McCay (1905-1906), in the public domain.
 
-Software libre bajo la GNU GPL, versión 2 o posterior. Ver [COPYING](COPYING).
+Free software under the GNU GPL, version 2 or later. See [COPYING](COPYING).
