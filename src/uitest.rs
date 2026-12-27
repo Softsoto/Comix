@@ -378,7 +378,9 @@ fn sandbox() -> tempfile::TempDir {
 fn es() -> Prefs {
     // The library is shared by the tests running at the same time: opening
     // a book must not add it to "Recent" there (tested on its own).
-    Prefs { language: "es".into(), auto_add_to_recent: false, ..Default::default() }
+    // COMIX_SHOT_LANG=en takes the README captures in English.
+    let language = std::env::var("COMIX_SHOT_LANG").unwrap_or_else(|_| "es".into());
+    Prefs { language, auto_add_to_recent: false, ..Default::default() }
 }
 
 #[test]

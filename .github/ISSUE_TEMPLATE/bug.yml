@@ -1,0 +1,41 @@
+name: Report a bug
+description: Something does not work as it should · Algo no funciona
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What you did, what you expected and what happened. English or Spanish. Puedes escribir en español.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Comix version
+      description: It is in Help > About.
+      placeholder: 5.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: format
+    attributes:
+      label: File format
+      description: If the problem happens when opening a comic.
+      placeholder: CBZ, CBR, CB7, PDF…
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or error messages
+      description: Do not upload copyrighted comics. The format and how the file was made are enough.
